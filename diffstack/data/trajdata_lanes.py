@@ -6,8 +6,51 @@ from typing import Dict, Iterable
 from trajdata.utils.arr_utils import angle_wrap
 from trajdata.data_structures.collation import CustomCollateData
 from trajdata.maps.vec_map import VectorMap
-from trajdata.utils.arr_utils import batch_nd_transform_points_angles_np, angle_wrap, batch_proj
+from trajdata.utils.arr_utils import angle_wrap
 from diffstack.utils.utils import convert_state_pred2plan, lane_frenet_features_simple
+
+
+def batch_nd_transform_points_angles_np(points_xyh: np.ndarray, tf: np.ndarray) -> np.ndarray:
+    """Apply homogeneous transforms to (x, y, heading) points.
+
+    Args:
+        points_xyh: [..., 3] array of x, y, heading (radians).
+        tf: [..., 3, 3] homogeneous transform matrices. Can broadcast or be a single 3x3.
+
+    Returns:
+        Transformed points with updated heading.
+    """
+    points_xyh = np.asarray(points_xyh)
+    tf = np.asarray(tf)
+
+    # Ensure tf has matching leading dims for broadcasting
+    rot = tf[..., :2, :2]
+    trans = tf[..., :2, 2]
+
+    xy = points_xyh[..., :2]
+    theta = points_xyh[..., 2]
+
+    xy_out = np.einsum("...ij,...j->...i", rot, xy) + trans
+    # Rotation angle of tf: atan2(r10, r00)
+    tf_angle = np.arctan2(rot[..., 1, 0], rot[..., 0, 0])
+    theta_out = angle_wrap(theta + tf_angle)
+
+    return np.concatenate([xy_out, theta_out[..., None]], axis=-1)
+
+
+def batch_proj(xyh_ref: np.ndarray, xyh_seq: np.ndarray):
+    """Project reference pose into each lane frame.
+
+    Returns longitudinal (delta_x), lateral (delta_y), and heading difference (dpsi)
+    for each lane point in xyh_seq relative to xyh_ref.
+    """
+    delta = xyh_seq[..., :2] - xyh_ref[..., :2]
+    c = np.cos(xyh_seq[..., 2])
+    s = np.sin(xyh_seq[..., 2])
+    delta_x = delta[..., 0] * c + delta[..., 1] * s
+    delta_y = -delta[..., 0] * s + delta[..., 1] * c
+    dpsi = angle_wrap(xyh_ref[..., 2] - xyh_seq[..., 2])
+    return delta_x, delta_y, dpsi
 
 
 class LanesList(list, CustomCollateData):

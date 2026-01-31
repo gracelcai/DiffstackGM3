@@ -21,6 +21,75 @@ from diffstack.data import agent_batch_extras, scene_batch_extras
 from diffstack.utils.utils import all_gather
 
 
+# def prepare_sdd_data_wrapper(rank, hyperparams, scene_centric=True):
+#     """Wrapper to provide SDD data in a compatible format."""
+#     from diffstack.data.sdd_trajdata import prepare_sdd_data
+    
+#     data_dirs = json.loads(hyperparams['data_loc_dict'])
+#     sdd_data_dir = data_dirs.get('sdd', './data/sdd')
+    
+#     # Extract scene name from train_data (format: sdd-sceneName)
+#     train_split = hyperparams['train_data']
+#     eval_split = hyperparams['eval_data']
+    
+#     scene_name = train_split.split('-')[1] if '-' in train_split else 'deathCircle'
+    
+#     # Load SDD data
+#     train_loader, train_sampler, train_dataset, eval_loader, eval_sampler, eval_dataset = prepare_sdd_data(
+#         data_dir=sdd_data_dir,
+#         scene_name=scene_name,
+#         history_sec=hyperparams['history_sec'],
+#         future_sec=hyperparams['prediction_sec'],
+#         batch_size=hyperparams['batch_size'],
+#         eval_batch_size=hyperparams['eval_batch_size'],
+#         num_workers=hyperparams['preprocess_workers'],
+#         rank=rank,
+#         world_size=hyperparams['world_size'],
+#         agent_type_filter='BICYCLE',
+#         dt=hyperparams['dt']
+#     )
+    
+#     # Create dummy input wrapper
+#     input_wrapper = lambda batch: {"batch": batch}
+    
+#     # Return in the same format as trajdata loader
+#     return train_loader, train_sampler, train_dataset, eval_loader, eval_sampler, eval_dataset, input_wrapper
+
+
+def prepare_imptc_data_wrapper(rank, hyperparams, scene_centric=True):
+    """Wrapper to provide IMPTC data in a compatible format."""
+    from diffstack.data.imptc_trajdata import prepare_imptc_data
+    
+    data_dirs = json.loads(hyperparams['data_loc_dict'])
+    imptc_data_dir = data_dirs.get('imptc', './data/imptc_trajectory_dataset')
+    
+    # Check if use_samples flag is set
+    use_samples = hyperparams.get('use_samples', False)
+    if isinstance(use_samples, str):
+        use_samples = use_samples.lower() in ('true', '1', 'yes')
+    
+    # Load IMPTC data
+    train_loader, train_sampler, train_dataset, eval_loader, eval_sampler, eval_dataset = prepare_imptc_data(
+        data_dir=imptc_data_dir,
+        history_sec=hyperparams['history_sec'],
+        future_sec=hyperparams['prediction_sec'],
+        batch_size=hyperparams['batch_size'],
+        eval_batch_size=hyperparams['eval_batch_size'],
+        num_workers=hyperparams['preprocess_workers'],
+        rank=rank,
+        world_size=hyperparams['world_size'],
+        agent_type_filter=hyperparams.get('agent_type_filter', 'BICYCLE'),
+        dt=hyperparams['dt'],
+        use_samples=use_samples
+    )
+    
+    # Create dummy input wrapper
+    input_wrapper = lambda batch: {"batch": batch}
+    
+    # Return in the same format as trajdata loader
+    return train_loader, train_sampler, train_dataset, eval_loader, eval_sampler, eval_dataset, input_wrapper
+
+
 def prepare_avdata(rank, hyperparams, scene_centric=True, use_cache=False):
 
     # Load cached data or process and cache data if cache file does not exists.
@@ -107,7 +176,7 @@ def prepare_avdata(rank, hyperparams, scene_centric=True, use_cache=False):
                                    incl_vector_map=True,
                                    raster_map_params=map_params,
                                    only_predict=[node_type for node_type in AgentType if node_type.name in hyperparams['pred_state']],
-                                   no_types=[AgentType.UNKNOWN, AgentType.BICYCLE, AgentType.MOTORCYCLE],
+                                   no_types=[AgentType.UNKNOWN] if hyperparams.get('include_mmv', False) else [AgentType.UNKNOWN, AgentType.BICYCLE, AgentType.MOTORCYCLE],
                                    num_workers=hyperparams['preprocess_workers'],
                                    cache_location=hyperparams['trajdata_cache_dir'],
                                    data_dirs=data_dirs,
@@ -129,7 +198,7 @@ def prepare_avdata(rank, hyperparams, scene_centric=True, use_cache=False):
                                    incl_vector_map=True,
                                    raster_map_params=map_params,
                                    only_predict=[node_type for node_type in AgentType if node_type.name in hyperparams['pred_state']],
-                                   no_types=[AgentType.UNKNOWN, AgentType.BICYCLE, AgentType.MOTORCYCLE],
+                                   no_types=[AgentType.UNKNOWN] if hyperparams.get('include_mmv', False) else [AgentType.UNKNOWN, AgentType.BICYCLE, AgentType.MOTORCYCLE],
                                    augmentations=augmentations if len(augmentations) > 0 else None,
                                    num_workers=hyperparams['preprocess_workers'],
                                    cache_location=hyperparams['trajdata_cache_dir'],

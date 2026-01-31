@@ -11,7 +11,9 @@
             //"module": "torch.distributed.run",
             "program": "./diffstack/train.py",
             "console": "integratedTerminal",
-            "env": {"PYDEVD_WARN_EVALUATION_TIMEOUT": "15"},
+            "env": {
+                "PYDEVD_WARN_EVALUATION_TIMEOUT": "15"
+            },
             "args": [
                 "--conf=./config/diffstack_default.json",
                 "--data_loc_dict={\"nusc_mini\": \"~/data/nuscenes_raw_annot\"}",
@@ -24,14 +26,16 @@
                 "--device=cuda:0",
                 "--debug",
             ],
-        },                      
+        },
         {
             "name": "Load pretrained model, cached data.",
             "type": "python",
             "request": "launch",
             "module": "torch.distributed.run",
             "console": "integratedTerminal",
-            "env": {"PYDEVD_WARN_EVALUATION_TIMEOUT": "15"},
+            "env": {
+                "PYDEVD_WARN_EVALUATION_TIMEOUT": "15"
+            },
             "args": [
                 "--nproc_per_node=1",
                 "./diffstack/train.py",
@@ -44,17 +48,18 @@
                 "--plan_cost=corl_default",
                 "--eval_batch_size=32",
                 "--load=~/data/corl22_public/diffstack_rl.pt",
-                "--debug",                
+                "--debug",
             ],
         },
-                     
         {
             "name": "Train model on preprocessed cache data.",
             "type": "python",
             "request": "launch",
             "module": "torch.distributed.run",
             "console": "integratedTerminal",
-            "env": {"PYDEVD_WARN_EVALUATION_TIMEOUT": "15"},
+            "env": {
+                "PYDEVD_WARN_EVALUATION_TIMEOUT": "15"
+            },
             "args": [
                 "--nproc_per_node=1",
                 "./diffstack/train.py",
@@ -66,6 +71,32 @@
                 "--dynamic_edges=yes",
                 "--plan_cost=corl_default",
                 "--device=cuda:0",
+            ],
+        },
+        {
+            "name": "Train DiffStack on SDD MMV (bicycles)",
+            "type": "python",
+            "request": "launch",
+            "program": "./diffstack/train.py",
+            "console": "integratedTerminal",
+            "env": {
+                "PYDEVD_WARN_EVALUATION_TIMEOUT": "15"
+            },
+            "args": [
+                "--conf=./config/sdd_mmv.json",
+                "--data_loc_dict={\"sdd\": \"./data/sdd\"}",
+                "--train_data=sdd-deathCircle",
+                "--eval_data=sdd-deathCircle",
+                "--dynamics_model=unicycle",
+                "--predictor=tpp",
+                "--plan_cost=corl_default_angle_fix",
+                "--plan_loss_scaler=50",
+                "--plan_loss_scaler2=5",
+                "--batch_size=32",
+                "--eval_batch_size=32",
+                "--include_mmv",
+                "--device=cuda:0",
+                "--debug",
             ],
         },
     ]

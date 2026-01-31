@@ -64,10 +64,20 @@ class LinearCost1(LinearBaseCost):
 
         # Weighted sum or weighted components
         if keep_components:
-            return (cost_terms * theta_vec.transpose(-1, -2))
+            result = (cost_terms * theta_vec.transpose(-1, -2))
         else:
             cost = torch.matmul(cost_terms, theta_vec).squeeze(-1)
-            return cost  # (T, ) or (T, b)
+            result = cost  # (T, ) or (T, b)
+        
+        # NaN/Inf check and safeguard - replace with large penalty instead of crashing
+        if torch.isnan(result).any() or torch.isinf(result).any():
+            print(f"[LinearCost1] Warning: NaN/Inf detected in cost output - replacing with large penalty")
+            print(f"  cost_terms has {torch.isnan(cost_terms).sum().item()} NaN values")
+            print(f"  result shape: {result.shape}")
+            # Replace NaN/Inf with a large penalty value (e.g., 1000)
+            result = torch.nan_to_num(result, nan=1000.0, posinf=1000.0, neginf=1000.0)
+        
+        return result
 
     @staticmethod
     def _compute_cost_terms(
@@ -99,7 +109,7 @@ class LinearCost1(LinearBaseCost):
         ego_lane_heading = torch.square(angle_wrap(x[..., 2] - lanes[..., 2]))
         # ego_lane_heading = torch.square(x[..., 2] - lanes[..., 2])
         ego_goal = torch.cat((torch.zeros_like(ego_lane_heading)[:-1],
-                              torch.square(x[-1, ..., :2] - goal).sum(dim=-1).unsqueeze(0)), dim=0) * 0.1
+                              torch.square(x[-1, ..., :2] - goal).sum(dim=-1).unsqueeze(0)), dim=0)
         control_cost = torch.square(u).sum(dim=-1)
 
         collision_reward = LinearCost1._collision_reward(
@@ -374,7 +384,7 @@ class LinearCostAngleBug(LinearCost1):
         # ego_lane_heading = torch.square(angle_wrap(x[..., 2] - lanes[..., 2]))
         ego_lane_heading = torch.square(x[..., 2] - lanes[..., 2])
         ego_goal = torch.cat((torch.zeros_like(ego_lane_heading)[:-1],
-                              torch.square(x[-1, ..., :2] - goal).sum(dim=-1).unsqueeze(0)), dim=0) * 0.1
+                              torch.square(x[-1, ..., :2] - goal).sum(dim=-1).unsqueeze(0)), dim=0)
         control_cost = torch.square(u).sum(dim=-1)
 
         collision_reward = LinearCost1._collision_reward(

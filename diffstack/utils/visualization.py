@@ -1,6 +1,9 @@
 from enum import unique
+import json
+import os
 import numpy as np
 import torch
+from PIL import Image
 
 from collections import defaultdict, OrderedDict
 from typing import Dict, Optional, Union, Any, Tuple
@@ -28,6 +31,132 @@ def legend_unique_labels(ax, **kwargs):
     plt.legend(handles, labels, **kwargs)
 
 
+def render_imptc_map(ax: Axes, map_patch: torch.Tensor, agent_pos: np.ndarray, 
+                     patch_size: int = 100, resolution: float = 0.1, 
+                     alpha: float = 0.3) -> None:
+    """
+    Render IMPTC segmentation map patch as shaded regions.
+    
+    Args:
+        ax: Matplotlib axis to draw on
+        map_patch: [C, H, W] map tensor where channels are:
+                   - Channel 0: road/bikelane (green)
+                   - Channel 1: lines/crosswalk (yellow)
+                   - Channel 2: sidewalk (blue)
+        agent_pos: [x, y] agent position in world coordinates
+        patch_size: Size of map patch in pixels (default: 100)
+        resolution: Meters per pixel (default: 0.1)
+        alpha: Transparency for map overlay (default: 0.3)
+    """
+    if map_patch is None or map_patch.numel() == 0:
+        return
+    
+    try:
+        # Convert tensor to numpy if needed
+        if isinstance(map_patch, torch.Tensor):
+            map_data = map_patch.cpu().numpy()
+        else:
+            map_data = map_patch
+        
+        # Ensure we have the right shape
+        if map_data.ndim != 3 or map_data.shape[0] < 1:
+            return
+        
+        # Map is centered at agent, so calculate world coordinates of patch corners
+        # patch_size is in pixels, resolution is meters/pixel
+        half_size_m = (patch_size / 2.0) * resolution
+        left = agent_pos[0] - half_size_m
+        right = agent_pos[0] + half_size_m
+        bottom = agent_pos[1] - half_size_m
+        top = agent_pos[1] + half_size_m
+        
+        # Combine channels into RGB image for visualization
+        # Ensure we have at least 3 channels, pad with zeros if needed
+        channels = max(3, map_data.shape[0])
+        map_rgb = np.zeros((map_data.shape[1], map_data.shape[2], 3), dtype=np.float32)
+        
+        # Channel 0 (road/bikelane) -> Green
+        if map_data.shape[0] > 0:
+            map_rgb[:, :, 1] = np.clip(map_data[0], 0, 1)
+        # Channel 1 (lines/crosswalk) -> Red  
+        if map_data.shape[0] > 1:
+            map_rgb[:, :, 0] = np.clip(map_data[1], 0, 1)
+        # Channel 2 (sidewalk) -> Blue
+        if map_data.shape[0] > 2:
+            map_rgb[:, :, 2] = np.clip(map_data[2], 0, 1)
+        
+        # Display map as shaded overlay
+        # origin='lower' ensures y-axis matches world coordinates
+        ax.imshow(map_rgb, extent=(left, right, bottom, top), origin='lower', 
+                  alpha=alpha, zorder=1, interpolation='nearest')
+    except Exception as e:
+        print(f"Error rendering map: {e}")
+        return
+
+
+def render_full_imptc_map(ax: Axes, map_dir: str, alpha: float = 0.25) -> None:
+    """Render the full IMPTC segmentation map from disk.
+
+    Args:
+        ax: Matplotlib axis to draw on
+        map_dir: Directory containing channel_*.png and metadata.json
+        alpha: Transparency for map overlay
+    """
+    try:
+        metadata_path = os.path.join(map_dir, "metadata.json")
+        if not os.path.exists(metadata_path):
+            print(f"[Map Debug] metadata.json not found in {map_dir}")
+            return
+
+        with open(metadata_path, "r") as f:
+            metadata = json.load(f)
+
+        bounds = metadata.get("bounds")
+        resolution = metadata.get("resolution", 0.1)
+        if not bounds or len(bounds) != 4:
+            print(f"[Map Debug] Invalid bounds in metadata: {bounds}")
+            return
+
+        x_min, x_max, y_min, y_max = bounds
+
+        channels = []
+        for c in range(3):
+            channel_path = os.path.join(map_dir, f"channel_{c}.png")
+            if not os.path.exists(channel_path):
+                print(f"[Map Debug] Missing channel_{c}.png in {map_dir}")
+                channels.append(None)
+                continue
+            img = Image.open(channel_path).convert('L')
+            channel = np.array(img, dtype=np.float32) / 255.0
+            channels.append(channel)
+
+        # Pad missing channels with zeros
+        valid_channels = [ch for ch in channels if ch is not None]
+        max_h = max([ch.shape[0] for ch in valid_channels]) if valid_channels else 0
+        max_w = max([ch.shape[1] for ch in valid_channels]) if valid_channels else 0
+        map_rgb = np.zeros((max_h, max_w, 3), dtype=np.float32)
+
+        if channels[0] is not None:
+            map_rgb[: channels[0].shape[0], : channels[0].shape[1], 1] = np.clip(channels[0], 0, 1)  # Green
+        if channels[1] is not None:
+            map_rgb[: channels[1].shape[0], : channels[1].shape[1], 0] = np.clip(channels[1], 0, 1)  # Red
+        if channels[2] is not None:
+            map_rgb[: channels[2].shape[0], : channels[2].shape[1], 2] = np.clip(channels[2], 0, 1)  # Blue
+
+        # Apply Gaussian smoothing to reduce splotchiness
+        from scipy.ndimage import gaussian_filter
+        for c in range(3):
+            map_rgb[:, :, c] = gaussian_filter(map_rgb[:, :, c], sigma=1.5)
+
+        # Extent uses world coordinates from metadata bounds
+        # Use bilinear interpolation for smoother appearance
+        ax.imshow(map_rgb, extent=(x_min, x_max, y_min, y_max), origin='lower', alpha=alpha, zorder=0, interpolation='bilinear')
+        print(f"[Map Debug] Rendered full map from {map_dir} with extent ({x_min}, {x_max}, {y_min}, {y_max}) and resolution {resolution}")
+    except Exception as e:
+        print(f"[Map Debug] Error rendering full map: {e}")
+        return
+
+
 def plot_plan_input_batch(
     batch: Union[AgentBatch, SceneBatch],
     batch_idx: int,
@@ -35,6 +164,9 @@ def plot_plan_input_batch(
     legend: bool = True,
     show: bool = True,
     close: bool = True,
+    use_map: bool = True,
+    use_full_map: bool = False,
+    full_map_dir: Optional[str] = None,
 ) -> None:
     if ax is None:
         _, ax = plt.subplots()
@@ -63,73 +195,75 @@ def plot_plan_input_batch(
     lane_projection_points: torch.Tensor = batch.extras['lane_projection_points'][batch_idx].cpu()
     goal: torch.Tensor = batch.extras['goal'][batch_idx].cpu()
 
-    # Map
-    if batch.maps is not None:
-        agent_from_world_tf: torch.Tensor = batch.agents_from_world_tf[batch_idx].cpu()
-        world_from_raster_tf: torch.Tensor = torch.linalg.inv(
-            batch.rasters_from_world_tf[batch_idx].cpu()
-        )
+    # Map visualization
+    if use_map:
+        if use_full_map and full_map_dir is None:
+            extras = getattr(batch, "extras", None)
+            if isinstance(extras, dict):
+                full_map_dir = extras.get("map_dir") or extras.get("full_map_dir")
 
-        agent_from_raster_tf: torch.Tensor = agent_from_world_tf @ world_from_raster_tf
+        if use_full_map and full_map_dir:
+            render_full_imptc_map(ax, full_map_dir, alpha=0.2)
+        elif getattr(batch, "maps", None) is not None:
+            map_patch = batch.maps[batch_idx]
+            agent_pos = pred_agent_history_xy[-1, :2].numpy()  # Current agent position
+            
+            # Try using transformation matrices if available (for NuScenes-like datasets)
+            if hasattr(batch, 'agents_from_world_tf') and hasattr(batch, 'rasters_from_world_tf'):
+                try:
+                    agent_from_world_tf: torch.Tensor = batch.agents_from_world_tf[batch_idx].cpu()
+                    world_from_raster_tf: torch.Tensor = torch.linalg.inv(
+                        batch.rasters_from_world_tf[batch_idx].cpu()
+                    )
+                    agent_from_raster_tf: torch.Tensor = agent_from_world_tf @ world_from_raster_tf
+                    patch_size: int = batch.maps[batch_idx].shape[-1]
 
-        patch_size: int = batch.maps[batch_idx].shape[-1]
+                    left_extent: float = (agent_from_raster_tf @ torch.tensor([0.0, 0.0, 1.0]))[0].item()
+                    right_extent: float = (agent_from_raster_tf @ torch.tensor([patch_size, 0.0, 1.0]))[0].item()
+                    bottom_extent: float = (agent_from_raster_tf @ torch.tensor([0.0, patch_size, 1.0]))[1].item()
+                    top_extent: float = (agent_from_raster_tf @ torch.tensor([0.0, 0.0, 1.0]))[1].item()
 
-        left_extent: float = (agent_from_raster_tf @ torch.tensor([0.0, 0.0, 1.0]))[
-            0
-        ].item()
-        right_extent: float = (
-            agent_from_raster_tf @ torch.tensor([patch_size, 0.0, 1.0])
-        )[0].item()
-        bottom_extent: float = (
-            agent_from_raster_tf @ torch.tensor([0.0, patch_size, 1.0])
-        )[1].item()
-        top_extent: float = (agent_from_raster_tf @ torch.tensor([0.0, 0.0, 1.0]))[
-            1
-        ].item()
-
-        ax.imshow(
-            RasterizedMap.to_img(
-                batch.maps[batch_idx].cpu(),
-                # [[0], [1], [2]]
-                # [[0, 1, 2], [3, 4], [5, 6]],
-            ),
-            extent=(
-                left_extent,
-                right_extent,
-                bottom_extent,
-                top_extent,
-            ),
-            alpha=0.3,
-        )
+                    ax.imshow(
+                        RasterizedMap.to_img(batch.maps[batch_idx].cpu()),
+                        extent=(left_extent, right_extent, bottom_extent, top_extent),
+                        alpha=0.3,
+                    )
+                except:
+                    # Fall back to simple IMPTC-style rendering
+                    render_imptc_map(ax, map_patch, agent_pos, patch_size=100, resolution=0.1, alpha=0.2)
+            else:
+                # Use simple IMPTC-style rendering (no transformation matrices)
+                render_imptc_map(ax, map_patch, agent_pos, patch_size=100, resolution=0.1, alpha=0.2)
 
     # Lanes
-    if robot_ind >= 0:
-        ax.scatter(
-            lane_projection_points[:, 0],
-            lane_projection_points[:, 1],
-            s=15,
-            c="black",
-            label="Lane projections",
-        )
-        if 'lanes_near_goal' in batch.extras:
-            lanes_near_goal = batch.extras['lanes_near_goal'][batch_idx]
-            ax.plot([], [], c="grey", ls="--", label="Goal lanes")
-            for lane_near_goal in lanes_near_goal:
-                ax.plot(lane_near_goal[:, 0], lane_near_goal[:, 1], c="grey", ls="--")
+    # if robot_ind >= 0:
+    #     ax.scatter(
+    #         lane_projection_points[:, 0],
+    #         lane_projection_points[:, 1],
+    #         s=15,
+    #         c="black",
+    #         label="Lane projections",
+    #     )
+    #     if 'lanes_near_goal' in batch.extras:
+    #         lanes_near_goal = batch.extras['lanes_near_goal'][batch_idx]
+    #         ax.plot([], [], c="grey", ls="--", label="Goal lanes")
+    #         for lane_near_goal in lanes_near_goal:
+    #             if lane_near_goal.ndim >= 2 and lane_near_goal.shape[0] > 0:
+    #                 ax.plot(lane_near_goal[:, 0], lane_near_goal[:, 1], c="grey", ls="--")
 
     # Pred agent
-    ax.plot(pred_agent_history_xy[..., 0], pred_agent_history_xy[..., 1], c="orange", ls="--", label="Agent History")
-    ax.quiver(
-        pred_agent_history_xy[..., 0],
-        pred_agent_history_xy[..., 1],
-        pred_agent_history_xy[..., -1],
-        pred_agent_history_xy[..., -2],
-        color="k",
-        # scale=50,
-        width=2e-3,
-    )
-    ax.plot(pred_agent_future_xy[..., 0], pred_agent_future_xy[..., 1], c="violet", label="Agent Future")
-    ax.scatter(pred_agent_history_xy[pred_agent_cur_ind, 0], pred_agent_history_xy[pred_agent_cur_ind, 1], s=20, c="orangered", label="Agent Current")
+    # ax.plot(pred_agent_history_xy[..., 0], pred_agent_history_xy[..., 1], c="orange", ls="--", label="Agent History")
+    # ax.quiver(
+    #     pred_agent_history_xy[..., 0],
+    #     pred_agent_history_xy[..., 1],
+    #     pred_agent_history_xy[..., -1],
+    #     pred_agent_history_xy[..., -2],
+    #     color="k",
+    #     # scale=50,
+    #     width=2e-3,
+    # )
+    # ax.plot(pred_agent_future_xy[..., 0], pred_agent_future_xy[..., 1], c="violet", label="Agent Future")
+    # ax.scatter(pred_agent_history_xy[pred_agent_cur_ind, 0], pred_agent_history_xy[pred_agent_cur_ind, 1], s=20, c="orangered", label="Agent Current")
 
     # Ego + goal
     if robot_ind >= 0:
@@ -140,28 +274,28 @@ def plot_plan_input_batch(
         ax.scatter(
             ego_hist[None, neighbor_cur_ind[robot_ind], 0],
             ego_hist[None, neighbor_cur_ind[robot_ind], 1],
-            s=20,
+            s=150,
             c="red",
             label="Ego Current",
         )
-        ax.scatter(goal[None, 0], goal[None, 1], s=15, c="purple", label="Goal")
+        ax.scatter(goal[None, 0], goal[None, 1], s=120, c="purple", label="Goal")
 
     # Neighbors
     neighbors_idx = [i for i in range(batch.num_neigh[batch_idx]) if i != robot_ind]
     if len(neighbors_idx) > 0:
         ax.plot([], [], c="olive", ls="--", label="Neighbor History")
         for n in neighbors_idx:
-            ax.plot(neighbor_hist[n][:, 0], neighbor_hist[n, :, 1], c="olive", ls="--")
+            ax.plot(neighbor_hist[n, :, 0], neighbor_hist[n, :, 1], c="olive", ls="--")
 
         ax.plot([], [], c="darkgreen", label="Neighbor Future")
         for n in neighbors_idx:
-            ax.plot(neighbor_fut[n][:, 0], neighbor_fut[n, :, 1], c="darkgreen")
+            ax.plot(neighbor_fut[n, :, 0], neighbor_fut[n, :, 1], c="darkgreen")
 
         ax.scatter(
-            torch.stack([neighbor_hist[n][neighbor_cur_ind[n], 0] for n in neighbors_idx], dim=0),
-            torch.stack([neighbor_hist[n][neighbor_cur_ind[n], 1] for n in neighbors_idx], dim=0),
-            s=20,
-            c="gold",
+            torch.stack([neighbor_hist[n, neighbor_cur_ind[n], 0] for n in neighbors_idx], dim=0),
+            torch.stack([neighbor_hist[n, neighbor_cur_ind[n], 1] for n in neighbors_idx], dim=0),
+            s=120,
+            c="black",
             label="Neighbor Current",
         )
 
@@ -211,6 +345,208 @@ def plot_plan_candidates(
     return ax
 
 
+def create_trajectory_comparison_video(
+    batch: Union[AgentBatch, SceneBatch],
+    plan_xu: np.ndarray,
+    batch_idx: int,
+    output_path: str = "trajectory_comparison.gif",
+    fps: int = 10,
+    figsize: Tuple[int, int] = (10, 8),
+) -> None:
+    """
+    Create an animated video comparing ground truth and predicted trajectories.
+    Uses efficient animation updates instead of redrawing entire plot each frame.
+    
+    Args:
+        batch: AgentBatch or SceneBatch containing trajectory data
+        plan_xu: Planned trajectory from DiffStack model, shape (T, 4) or (T, 6) containing [x, y, ...]
+        batch_idx: Index within the batch to visualize
+        output_path: Path to save the video/GIF
+        fps: Frames per second for the animation
+        figsize: Figure size in inches
+    """
+    if isinstance(batch, SceneBatch):
+        batch = batch.to_agent_batch(batch.extras["pred_agent_ind"])
+    
+    # Extract trajectory data
+    agent_name: str = batch.agent_name[batch_idx]
+    agent_type: AgentType = AgentType(batch.agent_type[batch_idx].item())
+    
+    agent_hist = batch.agent_hist[batch_idx].cpu().numpy()
+    agent_fut = batch.agent_fut[batch_idx, :, :2].cpu().numpy()
+    
+    # Get current agent index in history
+    if batch.history_pad_dir == batch.history_pad_dir.AFTER:
+        agent_cur_idx = batch.agent_hist_len[batch_idx].cpu().item() - 1
+    else:
+        agent_cur_idx = -1
+    
+    # Extract plan trajectory (x, y coordinates)
+    if isinstance(plan_xu, torch.Tensor):
+        plan_traj = plan_xu[:, :2].cpu().numpy()
+    else:
+        plan_traj = plan_xu[:, :2]
+    
+    # Get neighbors for context
+    neighbor_hist = batch.neigh_hist[batch_idx].cpu().numpy()
+    neighbor_fut = batch.neigh_fut[batch_idx].cpu().numpy()
+    
+    if batch.history_pad_dir == batch.history_pad_dir.AFTER:
+        neighbor_cur_idx = batch.neigh_hist_len[batch_idx].cpu().numpy() - 1
+    else:
+        neighbor_cur_idx = np.full(neighbor_hist.shape[0], -1, dtype=int)
+    
+    robot_ind = batch.extras['robot_ind'][batch_idx].cpu().item() if isinstance(batch.extras['robot_ind'][batch_idx], torch.Tensor) else batch.extras['robot_ind'][batch_idx]
+    
+    # Determine plot extent based on all trajectories
+    all_x = np.concatenate([agent_hist[:, 0], agent_fut[:, 0], plan_traj[:, 0], neighbor_hist[:, :, 0].flatten()])
+    all_y = np.concatenate([agent_hist[:, 1], agent_fut[:, 1], plan_traj[:, 1], neighbor_hist[:, :, 1].flatten()])
+    
+    x_min, x_max = all_x.min() - 5, all_x.max() + 5
+    y_min, y_max = all_y.min() - 5, all_y.max() + 5
+    
+    # Total time steps: history + future
+    num_hist = agent_hist.shape[0]
+    num_fut = agent_fut.shape[0]
+    total_steps = num_hist + num_fut + num_fut  # extra future steps for predictions
+    
+    fig, ax = plt.subplots(figsize=figsize)
+    
+    # Set up static plot elements
+    ax.set_xlim(x_min, x_max)
+    ax.set_ylim(y_min, y_max)
+    ax.set_aspect('equal')
+    ax.grid(True, alpha=0.3)
+    ax.set_xlabel('X Position (m)')
+    ax.set_ylabel('Y Position (m)')
+    
+    # Plot segmentation map if available
+    full_map_dir = None
+    extras = getattr(batch, "extras", None)
+    if isinstance(extras, dict):
+        full_map_dir = extras.get("map_dir") or extras.get("full_map_dir")
+
+    if full_map_dir:
+        try:
+            render_full_imptc_map(ax, full_map_dir, alpha=0.2)
+            print(f"[Map Debug] Full map rendered from {full_map_dir}")
+        except Exception as e:
+            print(f"[Map Debug] Error rendering full map: {e}")
+    elif hasattr(batch, 'maps') and batch.maps is not None:
+        try:
+            map_patch = batch.maps[batch_idx]
+            agent_pos = agent_hist[-1, :2]  # Current position
+            print(f"[Map Debug] Map shape: {map_patch.shape}, Agent pos: {agent_pos}")
+            render_imptc_map(ax, map_patch, agent_pos, patch_size=100, resolution=0.1, alpha=0.2)
+            print(f"[Map Debug] Map rendered successfully")
+        except Exception as e:
+            print(f"[Map Debug] Error rendering map: {e}")
+    else:
+        print(f"[Map Debug] No maps in batch (hasattr: {hasattr(batch, 'maps')}, maps is not None: {getattr(batch, 'maps', None) is not None})")
+    
+    # Plot reference trajectories (static)
+    ax.plot(agent_fut[:, 0], agent_fut[:, 1], 'v--', color='gray', 
+           linewidth=1, alpha=0.3, label='Full GT Future (reference)', markersize=3)
+    
+    # Plot neighbors for context (static)
+    if robot_ind >= 0:
+        ego_hist = neighbor_hist[int(robot_ind)]
+        ego_fut = neighbor_fut[int(robot_ind)]
+        ax.plot(ego_hist[:, 0], ego_hist[:, 1], 'o--', color='olive', 
+               linewidth=1.5, label='Ego History', alpha=0.7)
+        ax.plot(ego_fut[:, 0], ego_fut[:, 1], 's--', color='darkgreen', 
+               linewidth=1.5, label='Ego GT Future', alpha=0.7)
+    
+    neighbor_indices = [i for i in range(neighbor_hist.shape[0]) if i != robot_ind and i >= 0]
+    if len(neighbor_indices) > 0:
+        for n_idx in neighbor_indices[:3]:  # Limit to 3 neighbors for clarity
+            n_idx = int(n_idx)
+            ax.plot(neighbor_hist[n_idx, :, 0], neighbor_hist[n_idx, :, 1], 
+                   'o--', color='olive', linewidth=1, alpha=0.4)
+            ax.plot(neighbor_fut[n_idx, :, 0], neighbor_fut[n_idx, :, 1], 
+                   's--', color='darkgreen', linewidth=1, alpha=0.4)
+    
+    # Initialize dynamic line objects for efficient updates
+    hist_line, = ax.plot([], [], 'o-', color='orange', linewidth=2, label='History', markersize=4)
+    gt_fut_line, = ax.plot([], [], 's-', color='violet', linewidth=2, label='GT Future', markersize=4)
+    pred_line, = ax.plot([], [], '^-', color='blue', linewidth=2.5, label='Predicted Trajectory', 
+                         markersize=5, alpha=0.8)
+    
+    # Initialize scatter plots for current positions
+    hist_scatter = ax.scatter([], [], color='orangered', s=150, marker='o', label='Current (agent)',
+                             zorder=5, edgecolors='black', linewidth=2)
+    gt_fut_scatter = ax.scatter([], [], color='violet', s=100, marker='s', zorder=4)
+    pred_scatter = ax.scatter([], [], color='blue', s=100, marker='^', zorder=4, 
+                             edgecolors='darkblue', linewidth=1)
+    
+    title_text = ax.text(0.5, 0.98, '', transform=ax.transAxes, ha='center', va='top',
+                        fontsize=11, bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    
+    ax.legend(loc='best', fontsize=9, framealpha=0.9)
+    
+    def init():
+        """Initialize animation frame"""
+        hist_line.set_data([], [])
+        gt_fut_line.set_data([], [])
+        pred_line.set_data([], [])
+        hist_scatter.set_offsets(np.empty((0, 2)))
+        gt_fut_scatter.set_offsets(np.empty((0, 2)))
+        pred_scatter.set_offsets(np.empty((0, 2)))
+        title_text.set_text('')
+        return hist_line, gt_fut_line, pred_line, hist_scatter, gt_fut_scatter, pred_scatter, title_text
+    
+    def animate(frame):
+        """Update animation frame"""
+        # Show history up to current time
+        current_hist_idx = min(frame, num_hist - 1)
+        
+        # Update historical trajectory
+        hist_line.set_data(agent_hist[:current_hist_idx+1, 0], agent_hist[:current_hist_idx+1, 1])
+        hist_scatter.set_offsets(agent_hist[[current_hist_idx]])
+        
+        # Update future trajectories when past history
+        if frame >= num_hist:
+            future_idx = min(frame - num_hist, num_fut - 1)
+            
+            # Ground truth future
+            combined_gt = np.vstack([agent_hist[[current_hist_idx]], agent_fut[:future_idx+1]])
+            gt_fut_line.set_data(combined_gt[:, 0], combined_gt[:, 1])
+            gt_fut_scatter.set_offsets(agent_fut[[future_idx]])
+            
+            # Predicted trajectory
+            combined_pred = np.vstack([agent_hist[[current_hist_idx]], plan_traj[:future_idx+1]])
+            pred_line.set_data(combined_pred[:, 0], combined_pred[:, 1])
+            pred_scatter.set_offsets(plan_traj[[future_idx]])
+        else:
+            gt_fut_line.set_data([], [])
+            pred_line.set_data([], [])
+            gt_fut_scatter.set_offsets(np.empty((0, 2)))
+            pred_scatter.set_offsets(np.empty((0, 2)))
+        
+        # Update title
+        title_text.set_text(f"{str(agent_type)}/{agent_name} - Frame {frame}/{total_steps}")
+        
+        return hist_line, gt_fut_line, pred_line, hist_scatter, gt_fut_scatter, pred_scatter, title_text
+    
+    # Create animation with efficient blit updates
+    anim = FuncAnimation(fig, animate, init_func=init, frames=total_steps, 
+                        interval=1000//fps, blit=True, repeat=True)
+    
+    # Save animation
+    try:
+        from matplotlib.animation import PillowWriter
+        writer = PillowWriter(fps=fps)
+        anim.save(output_path, writer=writer)
+        print(f"Video saved to {output_path}")
+    except Exception as e:
+        print(f"Error saving with PillowWriter: {e}")
+        try:
+            anim.save(output_path, writer='imagemagick', fps=fps)
+            print(f"Video saved to {output_path} using imagemagick")
+        except Exception as e2:
+            print(f"Error saving video: {e2}")
+    
+    plt.close(fig)
 
 
 def plot_map(dataroot: Optional[str], map_name: Optional[str], map_patch: Tuple[float, float, float, float], nusc_map: Optional[NuScenesMap], figsize=(24, 24)) -> Tuple[Figure, plt.Axes]:
@@ -249,7 +585,7 @@ def visualize_plan_batch(nusc_maps, scenes, x_t, y_t, plan_data, plot_data, titl
     ego_gt_color = 'royalblue'
     gt_color = 'black'
     pred_color = 'orange'
-    pred_gt_color = 'yellow'
+    pred_gt_color = 'black'
     plan_gt_color = 'red'
     plan_nof_color = 'purple'
     plan_nopred_color = 'grey'
@@ -329,10 +665,15 @@ def visualize_plan_batch(nusc_maps, scenes, x_t, y_t, plan_data, plot_data, titl
     assert cost_components_batch.shape[0] == gt_pred_xy_batch.shape[0]
     assert hcost_components_batch.shape[0] == gt_pred_xy_batch.shape[0]
 
-    for batch_i in range(gt_pred_xy_batch.shape[0]):            
-        # Limit to number of requested plots
-        if num_plots > 0 and len(plotted_inds) >= num_plots:
-            break
+    # Choose evenly spaced examples across the filtered batch to visualize
+    total_examples = gt_pred_xy_batch.shape[0]
+    if num_plots and num_plots > 0:
+        num_examples = min(num_plots, total_examples)
+        selected_indices = np.unique(np.linspace(0, total_examples - 1, num=num_examples, dtype=int))
+    else:
+        selected_indices = np.arange(total_examples)
+
+    for batch_i in selected_indices:
 
         scene = scenes[batch_i]
         offset_x = np.array([scene.x_min, scene.y_min, 0., 0.])

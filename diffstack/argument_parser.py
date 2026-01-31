@@ -37,7 +37,7 @@ parser.add_argument('--device',
 
 # Data Parameters
 parser.add_argument("--data_source",
-                    help="Specifies the source of data [trajdata, trajdata-scene, cache]",
+                    help="Specifies the source of data [trajdata, trajdata-scene, sdd, cache]",
                     type=str,
                     default='trajdata')
 
@@ -74,6 +74,24 @@ parser.add_argument("--trajdata_cache_dir",
 parser.add_argument('--rebuild_cache',
                     help="Rebuild trajdata cache files.",
                     action='store_true')   
+
+parser.add_argument('--include_mmv',
+                    help="Include micro-mobility vehicles (bicycles, motorcycles) as ego agents",
+                    action='store_true')
+
+parser.add_argument('--use_samples',
+                    help="Use samples directory structure for IMPTC dataset",
+                    action='store_true')
+
+parser.add_argument('--agent_type_filter',
+                    help="Filter for specific agent type (e.g., BICYCLE, VEHICLE, PEDESTRIAN)",
+                    type=str,
+                    default='BICYCLE')
+
+parser.add_argument('--vis_agent_type',
+                    help="Filter visualization to specific agent type (e.g., BICYCLE, VEHICLE, PEDESTRIAN). If not set, visualizes all types.",
+                    type=str,
+                    default=None)
 
 # Training and eval parameters
 parser.add_argument('--load',
@@ -126,10 +144,20 @@ parser.add_argument('--vis_every',
                     type=int,
                     default=0)
 
+parser.add_argument('--vis_animate',
+                    help='generate animated trajectory comparison videos during visualization',
+                    action='store_true')
+
 parser.add_argument('--save_every',
                     help='how often to save during training, never if None',
                     type=int,
                     default=1)
+
+parser.add_argument('--dynamics_model',
+                    help='Dynamics model to use: unicycle or gm3',
+                    type=str,
+                    choices=['unicycle', 'gm3'],
+                    default='unicycle')
 
 parser.add_argument('--log_histograms',
                     help="Log historgrams during training.",
@@ -144,7 +172,7 @@ parser.add_argument('--cl_trajlen',
 parser.add_argument('--predictor',
                     help='Choose prediction model [tpp, constvel]',
                     type=str,
-                    default="tpp_origin")
+                    default="tpp")
 
 parser.add_argument('--planner',
                     help='Choice of planner [none, mpc, fan, fan_mpc, cvae]',

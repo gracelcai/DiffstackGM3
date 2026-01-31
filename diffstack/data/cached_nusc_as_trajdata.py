@@ -240,7 +240,8 @@ def get_neighbor_idx_for_planning(plan_data, plan_agent_choice="most_relevant"):
 def standardized_manual_state(x, x_origin, agent_type: str, dt: float, only2d=False):
     attention_radius = dict()
     attention_radius["PEDESTRIAN"] = 20.0
-    attention_radius["VEHICLE"] = 30.0    
+    attention_radius["VEHICLE"] = 30.0
+    attention_radius["BICYCLE"] = 30.0  # Use same as VEHICLE
     state_dict = {
       "PEDESTRIAN": {
         "position": ["x", "y"],
@@ -260,7 +261,8 @@ def standardized_manual_state(x, x_origin, agent_type: str, dt: float, only2d=Fa
     env = Environment(node_type_list=['VEHICLE', 'PEDESTRIAN'], standardization=standardization, dt=dt) 
     std_dict = {}
     _, std_dict["PEDESTRIAN"] = env.get_standardize_params(state_dict["PEDESTRIAN"], "PEDESTRIAN")   
-    _, std_dict["VEHICLE"] = env.get_standardize_params(state_dict["VEHICLE"], "VEHICLE")   
+    _, std_dict["VEHICLE"] = env.get_standardize_params(state_dict["VEHICLE"], "VEHICLE")
+    std_dict["BICYCLE"] = std_dict["VEHICLE"]  # Use same as VEHICLE
 
     std = np.array(std_dict[agent_type], dtype=np.float32)
     std[0:2] = attention_radius[agent_type]
@@ -278,7 +280,8 @@ def standardized_manual_state(x, x_origin, agent_type: str, dt: float, only2d=Fa
 def unstandardized_manual_state(x_standardized, x_origin, agent_type: str, dt: float, only2d=False):
     attention_radius = dict()
     attention_radius["PEDESTRIAN"] = 20.0
-    attention_radius["VEHICLE"] = 30.0    
+    attention_radius["VEHICLE"] = 30.0
+    attention_radius["BICYCLE"] = 30.0  # Use same as VEHICLE
     state_dict = {
       "PEDESTRIAN": {
         "position": ["x", "y"],
@@ -298,7 +301,8 @@ def unstandardized_manual_state(x_standardized, x_origin, agent_type: str, dt: f
     env = Environment(node_type_list=['VEHICLE', 'PEDESTRIAN'], standardization=standardization, dt=dt) 
     std_dict = {}
     _, std_dict["PEDESTRIAN"] = env.get_standardize_params(state_dict["PEDESTRIAN"], "PEDESTRIAN")   
-    _, std_dict["VEHICLE"] = env.get_standardize_params(state_dict["VEHICLE"], "VEHICLE")   
+    _, std_dict["VEHICLE"] = env.get_standardize_params(state_dict["VEHICLE"], "VEHICLE")
+    std_dict["BICYCLE"] = std_dict["VEHICLE"]  # Use same as VEHICLE
 
     std = np.array(std_dict[agent_type], dtype=np.float32)
     std[0:2] = attention_radius[agent_type]
@@ -334,7 +338,7 @@ def check_consistent(states, agent_type:str, dt):
 
 
 def convert_manual_hist_to_trajdata_hist(traj, agent_type: AgentType):
-    if agent_type == AgentType.VEHICLE:
+    if agent_type in (AgentType.VEHICLE, AgentType.BICYCLE):
         # "VEHICLE": { "position": ["x", "y"], "velocity": ["x", "y"], "acceleration": ["x", "y"], "heading": ["°", "d°"], "augment": ["ego_indicator"]      
         # History
         x, y, vx, vy, ax, ay, h, dh = torch.unbind(traj[..., :8], dim=-1)
@@ -352,7 +356,7 @@ def convert_manual_hist_to_trajdata_hist(traj, agent_type: AgentType):
 
 
 def convert_trajdata_hist_to_manual_hist(traj, agent_type: AgentType, dt: float):
-    if agent_type == AgentType.VEHICLE:
+    if agent_type in (AgentType.VEHICLE, AgentType.BICYCLE):
         # "VEHICLE": { "position": ["x", "y"], "velocity": ["x", "y"], "acceleration": ["x", "y"], "heading": ["°", "d°"], "augment": ["ego_indicator"]      
         # History
         x, y, vx, vy, ax, ay, sinh, cosh = torch.unbind(traj, dim=-1)
@@ -376,7 +380,7 @@ def convert_manual_fut_to_trajdata_fut(traj, agent_type: AgentType, ph:int, dt:f
     """
     traj: [..., T, future_state_dim]
     """
-    if agent_type == AgentType.VEHICLE:
+    if agent_type in (AgentType.VEHICLE, AgentType.BICYCLE):
         x_fut, u_gt, lanes, x_proj, u_t_fitted_dh, u_t_fitted_a, lane_points = torch.split(
                 traj, (4, 2, 3, 2, ph+1, ph+1, num_lane_points*3), dim=-1,)
         x, y, h, v = torch.unbind(x_fut, dim=-1)

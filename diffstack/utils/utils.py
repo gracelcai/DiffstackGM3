@@ -297,20 +297,45 @@ def convert_state_pred2plan(x_pred: Union[torch.Tensor, np.ndarray]):
 
     Prediction input: 'x', 'y', 'vx', 'vy', 'ax', 'ay', 'sintheta', 'costheta'
     Planning input: x, y, theta, v
+    
+    Note: For noisy data, consider using velocity direction instead of sin/cos heading
     """
     if isinstance(x_pred, torch.Tensor):
+        # Use velocity direction as heading (more robust for noisy data)
+        vx = x_pred[..., 2]
+        vy = x_pred[..., 3]
+        v_mag = torch.linalg.norm(x_pred[..., 2:4], dim=-1)
+        
+        # Use sin/cos from state, but fall back to velocity direction if velocity is too small
+        theta_from_sincos = torch.atan2(x_pred[..., 6], x_pred[..., 7])
+        theta_from_vel = torch.atan2(vy, vx)
+        
+        # Use velocity direction when moving, sin/cos when stationary
+        use_vel_heading = v_mag > 0.1  # threshold in m/s
+        theta = torch.where(use_vel_heading, theta_from_vel, theta_from_sincos)
+        
         x_plan = torch.stack([
             x_pred[..., 0],  # x
             x_pred[..., 1],  # y
-            torch.atan2(x_pred[..., 6], x_pred[..., 7]),  # theta
-            torch.linalg.norm(x_pred[..., 2:4], dim=-1),  # v
+            theta,           # theta
+            v_mag,           # v
         ], dim=-1)
     else:
+        vx = x_pred[..., 2]
+        vy = x_pred[..., 3]
+        v_mag = np.linalg.norm(x_pred[..., 2:4], axis=-1)
+        
+        theta_from_sincos = np.arctan2(x_pred[..., 6], x_pred[..., 7])
+        theta_from_vel = np.arctan2(vy, vx)
+        
+        use_vel_heading = v_mag > 0.1
+        theta = np.where(use_vel_heading, theta_from_vel, theta_from_sincos)
+        
         x_plan = np.stack([
             x_pred[..., 0],  # x
             x_pred[..., 1],  # y
-            np.arctan2(x_pred[..., 6], x_pred[..., 7]),  # theta
-            np.linalg.norm(x_pred[..., 2:4], axis=-1),  # v
+            theta,           # theta
+            v_mag,           # v
         ], axis=-1)
     return x_plan    
 

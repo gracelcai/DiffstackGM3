@@ -53,7 +53,7 @@ class TrajectronPredictor(Module):
                 raise ValueError("Inconsistent setting: state variables do not include ego_indicator but pred_ego_indicator != none")
         assert np.isclose(hyperparams['dt'] / hyperparams['plan_dt'], int(hyperparams['dt'] / hyperparams['plan_dt'])), "dt must be a multiple of plan_dt"
 
-        node_types = NodeTypeEnum(["VEHICLE", "PEDESTRIAN"])
+        node_types = NodeTypeEnum(["VEHICLE", "PEDESTRIAN", "BICYCLE"])
         edge_types = list(itertools.product(node_types, repeat=2))
         # Build models for each agent type
         self.node_models_dict = torch.nn.ModuleDict()  
@@ -109,6 +109,9 @@ class TrajectronPredictor(Module):
         inputs, inputs_st, first_history_indices, labels, labels_st, neighbors, neighbors_edge_value = self.parse_batch(batch)
 
         # Compute training loss
+        # Pass maps if available in batch
+        map_tensor = batch.maps if hasattr(batch, 'maps') and batch.maps is not None else None
+        
         with nullcontext() if self.hyperparams["train_pred"] else torch.no_grad():
             loss, y_dist, (x_tensor, ) =  model.train_loss(
                 inputs,
@@ -119,7 +122,7 @@ class TrajectronPredictor(Module):
                    neighbors,
                    neighbors_edge_value,
                    robot=None,
-                   map=None,
+                   map=map_tensor,
                    prediction_horizon=self.hyperparams["prediction_horizon"],
                    ret_dist=True, loss_weights=loss_weights)
 
@@ -148,7 +151,10 @@ class TrajectronPredictor(Module):
             raise NotImplementedError("Mixing agent types for prediction in a batch is not supported.")
         node_type: AgentType = agent_types[0]
 
-        model: MultimodalGenerativeCVAE = self.node_models_dict[node_type.name]
+        model_key = node_type.name
+        if model_key not in self.node_models_dict and node_type == AgentType.BICYCLE and AgentType.VEHICLE.name in self.node_models_dict:
+            model_key = AgentType.VEHICLE.name
+        model: MultimodalGenerativeCVAE = self.node_models_dict[model_key]
  
         inputs, inputs_st, first_history_indices, labels, labels_st, neighbors, neighbors_edge_value = self.parse_batch(batch)
 
@@ -194,20 +200,30 @@ class TrajectronPredictor(Module):
 
         if batch.history_pad_dir == PadDirection.AFTER:
             bs = batch.agent_hist.shape[0]
-            x = convert_trajdata_hist_to_manual_hist(batch.agent_hist.cpu(), AgentType.VEHICLE, self.hyperparams["dt"])
+            agent_types = batch.agent_types()
+            if len(agent_types) > 1:
+                raise NotImplementedError("Mixing agent types for prediction in a batch is not supported.")
+            node_type: AgentType = agent_types[0]
+            node_type_name = node_type.name
+
+            x = convert_trajdata_hist_to_manual_hist(batch.agent_hist.cpu(), node_type, self.hyperparams["dt"])
             x = history_padding_last_to_first(x, batch.agent_hist_len.cpu())
             y = batch.agent_fut[..., :2].cpu()
 
             x_origin_batch = x[:, -1, :].cpu().numpy()
             x_st_t = torch.stack([
-                standardized_manual_state(x[bi], x_origin_batch[bi], "VEHICLE", self.hyperparams["dt"], only2d=True) 
+                standardized_manual_state(x[bi], x_origin_batch[bi], node_type_name, self.hyperparams["dt"], only2d=True) 
                 for bi in range(bs)], dim=0)
             y_st_t = torch.stack([
-                standardized_manual_state(y[bi], x_origin_batch[bi], "VEHICLE", self.hyperparams["dt"], only2d=True) 
+                standardized_manual_state(y[bi], x_origin_batch[bi], node_type_name, self.hyperparams["dt"], only2d=True) 
                 for bi in range(bs)], dim=0)
 
             first_history_index = batch.agent_hist.shape[1] - batch.agent_hist_len.cpu()
-            neighbors_data_st = {("VEHICLE", "VEHICLE"): [[] for _ in range(bs)], ("VEHICLE", "PEDESTRIAN"): [[] for _ in range(bs)]}
+            neighbors_data_st = {
+                (node_type_name, "VEHICLE"): [[] for _ in range(bs)],
+                (node_type_name, "PEDESTRIAN"): [[] for _ in range(bs)],
+                (node_type_name, "BICYCLE"): [[] for _ in range(bs)],
+            }
 
             batch_neigh_hist = batch.neigh_hist.cpu()
             for bi in range(bs):
@@ -220,14 +236,22 @@ class TrajectronPredictor(Module):
                     if self.hyperparams["pred_ego_indicator"] != "none":
                         # augment with ego indicator
                         nhist_st = torch.nn.functional.pad(nhist_st, (0, 1), value=float(ni == 0))
-                    neighbors_data_st[("VEHICLE", agent_type.name)][bi].append(nhist_st)
+                    neighbors_data_st[(node_type_name, agent_type.name)][bi].append(nhist_st)
 
             # Convert edge weights. They are the same for vehciles and pedestriancs.
             if self.hyperparams["dynamic_edges"] == "yes":
                 edge_weight = [batch.extras["neigh_edge_weight"][bi][:batch.num_neigh[bi]] for bi in range(bs)]
-                neighbors_edge_value = {("VEHICLE", "VEHICLE"): edge_weight, ("VEHICLE", "PEDESTRIAN"): edge_weight}
+                neighbors_edge_value = {
+                    (node_type_name, "VEHICLE"): edge_weight,
+                    (node_type_name, "PEDESTRIAN"): edge_weight,
+                    (node_type_name, "BICYCLE"): edge_weight,
+                }
             else:
-                neighbors_edge_value = {("VEHICLE", "VEHICLE"): None, ("VEHICLE", "PEDESTRIAN"): None}
+                neighbors_edge_value = {
+                    (node_type_name, "VEHICLE"): None,
+                    (node_type_name, "PEDESTRIAN"): None,
+                    (node_type_name, "BICYCLE"): None,
+                }
         else:
             assert False
 
@@ -271,12 +295,16 @@ class TrajectronPredictorWithCacheData(TrajectronPredictor):
 
         # augment with ego indicator
         if self.hyperparams["pred_ego_indicator"] != "none":
+            agent_types = batch.agent_types()
+            if len(agent_types) > 1:
+                raise NotImplementedError("Mixing agent types for prediction in a batch is not supported.")
+            node_type_name = agent_types[0].name
             ext_neighbor_states = {}
             for edge_type, node_neighbor_states in neighbors_data_st.items():
                 ext_node_neighbor_states = []
                 for batch_i, neighbor_state in enumerate(node_neighbor_states):
                     ego_ind = plan_data['most_relevant_idx'][batch_i].int()
-                    if edge_type[1] == "VEHICLE":
+                    if edge_type[1] == node_type_name:
                         ext_node_neighbor_states.append([torch.nn.functional.pad(neighbor_state[i], (0, 1), value=(ego_ind == i).float()) for i in range(len(neighbor_state))])
                     else:
                         ext_node_neighbor_states.append([torch.nn.functional.pad(neighbor_state[i], (0, 1), value=0.) for i in range(len(neighbor_state))])

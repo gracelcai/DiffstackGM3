@@ -8,6 +8,8 @@ from trajdata.data_structures.agent import AgentType
 from diffstack.modules.cost_functions.cost_selector import get_cost_object
 from diffstack.modules.cost_functions.linear_base_cost import LinearBaseCost
 from diffstack.modules.dynamics_functions import ExtendedUnicycleDynamics
+from diffstack.modules.gm3_dynamics_functions import GM3Dynamics
+from diffstack.modules.gm3.typical_vehicles import create_bicycle
 from diffstack.modules.planners.fan_planner import FanPlanner
 from diffstack.modules.planners.mpc_utils.trajcost_mpc import TrajCostMPC, GradMethods
 
@@ -36,8 +38,17 @@ class FanMpcPlanner(Module):
         self.ph = int(hyperparams['prediction_sec'] / hyperparams['dt'])
         self.planh =  self.ph * int(hyperparams['dt'] / hyperparams['plan_dt'])
         
-        # Dynamics and cost
-        self.dyn_obj = ExtendedUnicycleDynamics(dt=self.hyperparams['plan_dt'])
+        # Dynamics and cost - configurable via --dynamics_model argument
+        dynamics_model = hyperparams.get('dynamics_model', 'unicycle')
+        if dynamics_model == 'gm3':
+            gm3_vehicle = hyperparams.get('gm3_vehicle', None)
+            plan_node_types = hyperparams.get('plan_node_types', [])
+
+            vehicle = create_bicycle()
+            vehicle = vehicle.to(self.device)  # Move vehicle to device
+            self.dyn_obj = GM3Dynamics(dt=self.hyperparams['plan_dt'], vehicle=vehicle)
+        else:  # unicycle (default)
+            self.dyn_obj = ExtendedUnicycleDynamics(dt=self.hyperparams['plan_dt'])
         # Load cost object from model registrat.
         # TODO we should check if the loaded model had the same cost function setting.
         self.cost_obj = self.model_registrar.get_model("planner_cost", self.get_plan_cost(hyperparams['plan_cost'], is_trainable=hyperparams["train_plan_cost"]))
@@ -116,6 +127,8 @@ class FanMpcPlanner(Module):
             plan_loss_batch = torch.zeros((0,), device=self.device)
             plan_valid = torch.zeros((0,), dtype=torch.bool, device=self.device)
             plan_converged = torch.zeros((0,), dtype=torch.bool, device=self.device)
+            plan_xu = torch.zeros((0, 0, 6), device=self.device)  # dummy plan_xu for non-planning agents (4D state + 2D control)
+            plan_info = {}
             metrics = {}
 
         # loss as metric
@@ -150,7 +163,8 @@ class FanMpcPlanner(Module):
             # If we cannot plan for anything in batch, create a dummy zero loss
             plan_loss_batch = torch.zeros((1,), device=self.device)
             plan_converged = torch.zeros((1, ), dtype=torch.bool, device=self.device)
-            plan_info = {}
+            plan_xu = torch.zeros((1, 1, 6), device=self.device)  # dummy plan_xu (4D state + 2D control)
+            plan_info = {'plan_xu': plan_xu.detach()}
             metrics = {}
             print ("Could not plan for anything in batch.")
 
@@ -270,6 +284,9 @@ class FanMpcPlanner(Module):
 
             else:
                 class_goaldist_loss = torch.zeros_like(plan_unbiased_d1_batch)
+                class_mse_loss = torch.zeros_like(plan_unbiased_d1_batch)
+                class_hcost_loss = torch.zeros_like(plan_unbiased_d1_batch)
+                dist_hcost_loss = torch.zeros_like(plan_unbiased_d1_batch)
                 maxmargin_goaldist = torch.zeros_like(plan_unbiased_d1_batch)
 
             # # Debug converged rate
@@ -292,8 +309,10 @@ class FanMpcPlanner(Module):
             plan_loss_components = []
             for loss_mode_i in loss_modes:
 
-                #### Trajfan planner losses
+                #### Trajfan planner losses (only valid for fan/fan_mpc)
                 if loss_mode_i == "class_goaldist":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = class_goaldist_loss
                     # Mask valid: the first two candidate costs should be finite
                     if traj_cost.shape[1] < 2:
@@ -305,6 +324,8 @@ class FanMpcPlanner(Module):
                     plan_loss_components.append(plan_loss_batch)
 
                 elif loss_mode_i == "class_mse":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = class_mse_loss
                     # Mask valid: the first two candidate costs should be finite
                     if traj_cost.shape[1] < 2:
@@ -316,6 +337,8 @@ class FanMpcPlanner(Module):
                     plan_loss_components.append(plan_loss_batch)
 
                 elif loss_mode_i == "class_mse2":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = class_mse_loss
                     # Mask valid: the first two candidate costs should be finite
                     if traj_cost.shape[1] < 2:
@@ -327,6 +350,8 @@ class FanMpcPlanner(Module):
                     plan_loss_components.append(plan_loss_batch)
 
                 elif loss_mode_i == "class_hcost":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = class_hcost_loss
                     # Mask valid: the first two candidate costs should be finite
                     if traj_cost.shape[1] < 2:
@@ -338,6 +363,8 @@ class FanMpcPlanner(Module):
                     plan_loss_components.append(plan_loss_batch)
 
                 elif loss_mode_i == "class_hcost2":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = class_hcost_loss
                     # Mask valid: the first two candidate costs should be finite
                     if traj_cost.shape[1] < 2:
@@ -349,6 +376,8 @@ class FanMpcPlanner(Module):
                     plan_loss_components.append(plan_loss_batch)
 
                 elif loss_mode_i == "dist_hcost":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = dist_hcost_loss
                     # Mask valid: the first two candidate costs should be finite
                     if traj_cost.shape[1] < 2:
@@ -360,6 +389,8 @@ class FanMpcPlanner(Module):
                     plan_loss_components.append(plan_loss_batch)
 
                 elif loss_mode_i == "maxmargin_goaldist":
+                    if self.hyperparams['planner'] not in ['fan', 'fan_mpc']:
+                        raise ValueError(f"Loss mode '{loss_mode_i}' requires fan or fan_mpc planner, but using '{self.hyperparams['planner']}'")
                     plan_loss_batch = maxmargin_goaldist
                     # Mask valids
                     plan_converged = plan_converged & lowest_other_cost.isfinite()
@@ -508,9 +539,9 @@ class FanMpcPlanner(Module):
         # agent_pres_fut = torch.concat([agent_pres, batch.agent_fut], dim=1)  # # b, T+1, 8
 
 
-        # we only want neigh_fut for vehicles
+        # we only want neigh_fut for vehicles and bicycles
         neigh_fut = batch.neigh_fut.clone()
-        nonvehicle_filter = (batch.neigh_types.int() != AgentType.VEHICLE)
+        nonvehicle_filter = (batch.neigh_types.int() != AgentType.VEHICLE) & (batch.neigh_types.int() != AgentType.BICYCLE)
         neigh_fut[nonvehicle_filter] = torch.nan
 
         # Convert state representation
@@ -521,6 +552,15 @@ class FanMpcPlanner(Module):
         # To get the present time step we need to index with history len, Because history is right-padded
         pres_history_ind = batch.neigh_hist_len.to(self.device)[plan_batch_filter, 0].unsqueeze(-1).unsqueeze(-1)-1
         ego_pres = torch.gather(ego_hist, 1, torch.repeat_interleave(pres_history_ind, 4, dim=2)).squeeze(1)  # b, 4
+        
+        # DEBUG: Check if initial heading matches direction to goal
+        if False:  # Set to True to enable debug prints
+            goal_debug = batch.extras['goal'][plan_batch_filter, ..., :2]
+            direction_to_goal = torch.atan2(goal_debug[:, 1] - ego_pres[:, 1], goal_debug[:, 0] - ego_pres[:, 0])
+            heading_diff = (direction_to_goal - ego_pres[:, 2]).abs()
+            print(f"Initial heading: {ego_pres[0, 2].item():.3f}, Direction to goal: {direction_to_goal[0].item():.3f}, Diff: {heading_diff[0].item():.3f}")
+            print(f"Initial velocity: {ego_pres[0, 3].item():.3f}")
+
 
         # # Choose N most relevant
         neigh_fut = neigh_fut[:, :MAX_PLAN_NEIGHBORS+1]  # b, N, T, 8

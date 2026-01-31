@@ -192,6 +192,27 @@ class TrajCostMPC(torch.nn.Module):
             x = util.get_traj(self.T, u, x_init=x_init, dynamics=dx)
             F, f = dx.linearized(x, util.detach_maybe(u), diff=False)
             C, c = cost.approx_quadratic(x, u, cost_inputs, diff=False)
+            
+            # NaN/Inf safeguard: Replace NaN/Inf in cost approximation with safe defaults
+            if torch.isnan(C).any() or torch.isinf(C).any():
+                print(f"[MPC] Warning: NaN/Inf detected in cost Hessian C (iteration {i})")
+                print(f"  C shape: {C.shape}, contains {torch.isnan(C).sum().item()} NaN values")
+                # Replace with identity-like matrix scaled by a small positive value
+                C = torch.nan_to_num(C, nan=1.0, posinf=100.0, neginf=100.0)
+                # Add small regularization to diagonal for stability
+                if C.ndim == 3:  # [T, n_batch, n_xu, n_xu]
+                    for t in range(C.shape[0]):
+                        for b in range(C.shape[1]):
+                            C[t, b].diagonal().add_(0.1)
+                elif C.ndim == 2:  # [T, n_xu, n_xu]
+                    for t in range(C.shape[0]):
+                        C[t].diagonal().add_(0.1)
+            
+            if torch.isnan(c).any() or torch.isinf(c).any():
+                print(f"[MPC] Warning: NaN/Inf detected in cost gradient c (iteration {i})")
+                print(f"  c shape: {c.shape}, contains {torch.isnan(c).sum().item()} NaN values")
+                # Replace with zeros
+                c = torch.nan_to_num(c, nan=0.0, posinf=0.0, neginf=0.0)
 
             x, u, back_out, for_out = self.solve_lqr_subproblem(
                 cost_inputs, x_init, C, c, F, f, cost, dx, x, u)

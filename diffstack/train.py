@@ -66,6 +66,14 @@ def train(rank, args):
         train_dataloader, train_sampler, train_dataset, eval_dataloader, eval_sampler, eval_dataset, input_wrapper = prepare_avdata(rank, hyperparams, scene_centric=False)
     elif hyperparams["data_source"] == "trajdata-scene":
         train_dataloader, train_sampler, train_dataset, eval_dataloader, eval_sampler, eval_dataset, input_wrapper = prepare_avdata(rank, hyperparams, scene_centric=True)
+    elif hyperparams["data_source"] == "sdd":
+        # Load SDD custom dataloader
+        from diffstack.data.trajdata_interface import prepare_sdd_data_wrapper
+        train_dataloader, train_sampler, train_dataset, eval_dataloader, eval_sampler, eval_dataset, input_wrapper = prepare_sdd_data_wrapper(rank, hyperparams, scene_centric=False)
+    elif hyperparams["data_source"] == "imptc":
+        # Load IMPTC custom dataloader
+        from diffstack.data.trajdata_interface import prepare_imptc_data_wrapper
+        train_dataloader, train_sampler, train_dataset, eval_dataloader, eval_sampler, eval_dataset, input_wrapper = prepare_imptc_data_wrapper(rank, hyperparams, scene_centric=False)
     elif hyperparams["data_source"] == "cache":
         # Load original cached data and convert it to trajdata
         train_dataloader, train_sampler, train_dataset, eval_dataloader, eval_sampler, eval_dataset, input_wrapper = prepare_cache_to_avdata(rank, hyperparams, args, diffstack)
@@ -89,13 +97,24 @@ def train(rank, args):
     lr_scheduler = None
     step_scheduler = None
     plan_cost_lr = hyperparams['cost_grad_scaler'] * hyperparams['learning_rate']
-    optimizer = optim.Adam([{'params': model_registrar.get_all_but_name_match('map_encoder').parameters()},
-                            {'params': model_registrar.get_name_match('map_encoder').parameters(),
-                             'lr': hyperparams['map_enc_learning_rate']},
-                            {'params': model_registrar.get_name_match('planner_cost').parameters(), 
-                             'lr': plan_cost_lr}
-                            ], 
-                           lr=hyperparams['learning_rate'])
+    
+    # Build optimizer with all parameter groups
+    param_groups = [
+        {'params': model_registrar.get_all_but_name_match('map_encoder').parameters()},
+        {'params': model_registrar.get_name_match('map_encoder').parameters(),
+         'lr': hyperparams['map_enc_learning_rate']},
+        {'params': model_registrar.get_name_match('planner_cost').parameters(), 
+         'lr': plan_cost_lr}
+    ]
+    
+    # Add vehicle parameters (align_gain, r_damp) if using GM3 dynamics
+    if hyperparams.get('dynamics_model') == 'gm3' and hasattr(diffstack_module, 'components'):
+        planner_obj = diffstack_module.components.get('plan')
+        if planner_obj is not None and hasattr(planner_obj, 'dyn_obj') and hasattr(planner_obj.dyn_obj, 'vehicle'):
+            vehicle_params = planner_obj.dyn_obj.vehicle.parameters()
+            param_groups.append({'params': vehicle_params, 'lr': hyperparams['learning_rate']})
+    
+    optimizer = optim.Adam(param_groups, lr=hyperparams['learning_rate'])
     # Set Learning Rate
     if hyperparams['learning_rate_style'] == 'const':
         lr_scheduler = optim.lr_scheduler.ExponentialLR(optimizer, gamma=1.0)
@@ -235,10 +254,20 @@ def train(rank, args):
     #          VISUALIZATION        #
     #################################
 
-    def run_visualization(epoch, curr_iter, dataset_name, dataset = None, dataloader = None, num_plots=10):
+    def run_visualization(epoch, curr_iter, dataset_name, dataset = None, dataloader = None, num_plots=10, agent_type_filter=None):
         with torch.no_grad():
             if dataset is not None:
-                batch_idxs = random.sample(range(len(dataset)), num_plots)
+                # Filter for specific agent type if requested
+                if agent_type_filter is not None:
+                    from trajdata.data_structures.agent import AgentType
+                    target_type = AgentType[agent_type_filter.upper()] if isinstance(agent_type_filter, str) else agent_type_filter
+                    batch_idxs = [i for i in range(len(dataset)) if dataset[i].agent_type == target_type]
+                else:
+                    batch_idxs = list(range(len(dataset)))
+                
+                # Get first N trajectories
+                batch_idxs = batch_idxs[:num_plots]
+
                 batch: AgentBatch = dataset.get_collate_fn(pad_format="right")(
                     [dataset[i] for i in batch_idxs]
                 )
@@ -254,8 +283,13 @@ def train(rank, args):
             # Only keep elements in batch that are valid for planning
             batch = batch.filter_batch(outputs['plan.valid'])
 
-            # TODO this is not fixed, wrongly indexing plan output
+            # Skip visualization if there are no valid agents to plan for
+            if plan_xu.shape[1] == 0:
+                print("[Visualization] Skipping batch: no valid agents to plan for.")
+                return
+
             images = list()
+            video_paths = list()
             for batch_idx in trange(min(batch.agent_fut.shape[0], num_plots), desc="Visualizing Random Predictions"):
                 plan_x = plan_xu[:, batch_idx, :4]
 
@@ -264,7 +298,16 @@ def train(rank, args):
                     plan_candidates_x = outputs['plan.fan.candidate_xu'][batch_idx][..., :2].cpu().numpy()  # N, T+1, 6
                     plan_vis.plot_plan_candidates(plan_candidates_x, batch_idx=batch_idx, ax=ax)
 
-                plan_vis.plot_plan_input_batch(batch, batch_idx=batch_idx, ax=ax, legend=False, show=False, close=False)
+                plan_vis.plot_plan_input_batch(
+                    batch,
+                    batch_idx=batch_idx,
+                    ax=ax,
+                    legend=False,
+                    show=False,
+                    close=False,
+                    use_full_map=True,
+                    use_map=hyperparams.get("data_source") not in ["sdd"],
+                )
                 plan_vis.plot_plan_result(plan_x, ax=ax)
 
                 # Legend
@@ -274,9 +317,37 @@ def train(rank, args):
                     fig,
                     caption=f"Batch_idx: {batch_idx}"  # " Pred agent: {batch.agent_name[batch_idx]}"
                 ))
+                
+                # Create trajectory comparison video if enabled
+                if hyperparams.get("vis_animate", False):
+                    try:
+                        # Use model_dir returned by prepare_logging for storing visualization artifacts
+                        video_path = f"{model_dir}/trajectory_comparison_batch{batch_idx}_epoch{epoch}.gif"
+                        plan_vis.create_trajectory_comparison_video(
+                            batch, 
+                            plan_x, 
+                            batch_idx=batch_idx,
+                            output_path=video_path,
+                            fps=5
+                        )
+                        video_paths.append(video_path)
+                    except Exception as e:
+                        print(f"Warning: Could not create trajectory comparison video: {e}")
 
             if log_writer:
                 log_writer.log({f"{dataset_name}/predictions_viz": images}, step=curr_iter)
+                
+                # Log videos to wandb if available and enabled
+                if hyperparams.get("vis_animate", False) and video_paths and log_writer:
+                    try:
+                        video_logs = {}
+                        for i, vp in enumerate(video_paths[:3]):  # Log first 3 videos
+                            if os.path.exists(vp):
+                                video_logs[f"{dataset_name}/trajectory_comparison_{i}"] = wandb.Video(vp, fps=5, format="gif")
+                        if video_logs:
+                            log_writer.log(video_logs, step=curr_iter)
+                    except Exception as e:
+                        print(f"Warning: Could not log videos to wandb: {e}")
 
             if hyperparams["debug"]:
                print ("Breakpoint here for plot interaction") 
@@ -350,6 +421,21 @@ def train(rank, args):
                 # Clipping gradients.
             if hyperparams['grad_clip'] is not None:
                 nn.utils.clip_grad_value_(model_registrar.get_all_but_name_match(['planner_cost']).parameters(), hyperparams['grad_clip'])
+            
+            # Add stricter gradient clipping for vehicle and tire parameters to prevent instability
+            if hyperparams.get('dynamics_model') == 'gm3' and hasattr(diffstack_module, 'components'):
+                planner_obj = diffstack_module.components.get('plan')
+                if planner_obj is not None and hasattr(planner_obj, 'dyn_obj'):
+                    dyn_obj = planner_obj.dyn_obj
+                    if hasattr(dyn_obj, 'vehicle') and dyn_obj.vehicle is not None:
+                        vehicle = dyn_obj.vehicle
+                        # Clip vehicle parameters with stricter bounds
+                        vehicle_grad_clip = 0.1  # Stricter clipping for physical parameters
+                        for param_name, param in vehicle.named_parameters():
+                            if param.grad is not None and torch.isnan(param.grad).any():
+                                param.grad.zero_()  # Zero out NaN gradients
+                            elif param.grad is not None:
+                                param.grad.clamp_(-vehicle_grad_clip, vehicle_grad_clip)
 
             # # Debug gradients
             # if batch_idx == 0:
@@ -420,15 +506,45 @@ def train(rank, args):
             if rank == 0 and not hyperparams['debug']:
                 step_timer_stop = time.time()
                 elapsed = step_timer_stop - step_timer_start
-                    
-                log_writer.log({
-                        "train/learning_rate": lr_scheduler.get_last_lr()[0],
-                        "train/loss": train_loss.detach().item(),
-                        "steps_per_sec": 1 / elapsed,
-                        "epoch": epoch,
-                        "batch": batch_idx,
-                        "global_step": curr_iter,  # TODO kept this for compatibility with old tensorboard based logging
-                    }, step=curr_iter, commit=True)
+                
+                # Log vehicle parameters if using GM3 dynamics
+                log_dict = {
+                    "train/learning_rate": lr_scheduler.get_last_lr()[0],
+                    "train/loss": train_loss.detach().item(),
+                    "steps_per_sec": 1 / elapsed,
+                    "epoch": epoch,
+                    "batch": batch_idx,
+                    "global_step": curr_iter,  # TODO kept this for compatibility with old tensorboard based logging
+                }
+                
+                # Add GM3 vehicle and tire parameters to wandb
+                if hyperparams.get('dynamics_model') == 'gm3' and hasattr(diffstack_module, 'components'):
+                    planner_obj = diffstack_module.components.get('plan')
+                    if planner_obj is not None and hasattr(planner_obj, 'dyn_obj'):
+                        dyn_obj = planner_obj.dyn_obj
+                        if hasattr(dyn_obj, 'vehicle') and dyn_obj.vehicle is not None:
+                            vehicle = dyn_obj.vehicle
+                            
+                            # Vehicle parameters
+                            log_dict["physical_parameters/vehicle/align_gain"] = vehicle.align_gain.item()
+                            log_dict["physical_parameters/vehicle/r_damp"] = vehicle.r_damp.item()
+                            log_dict["physical_parameters/vehicle/l_damp"] = vehicle.l_damp.item()
+                            log_dict["physical_parameters/vehicle/Iz"] = vehicle.Iz.item()
+                            log_dict["physical_parameters/vehicle/m"] = vehicle.m.item()
+                            log_dict["physical_parameters/vehicle/lf"] = vehicle.lf.item()
+                            log_dict["physical_parameters/vehicle/lr"] = vehicle.lr.item()
+                            log_dict["physical_parameters/vehicle/w"] = vehicle.w.item()
+                            log_dict["physical_parameters/vehicle/h_cg"] = vehicle.h_cg.item()
+                            
+                            # Tire parameters
+                            if hasattr(vehicle, 'tires') and vehicle.tires is not None:
+                                for tire_idx, tire in enumerate(vehicle.tires):
+                                    log_dict[f"physical_parameters/tire_{tire_idx}/mu"] = tire.mu.item()
+                                    log_dict[f"physical_parameters/tire_{tire_idx}/cp"] = tire.cp.item()
+                                    log_dict[f"physical_parameters/tire_{tire_idx}/a"] = tire.a.item()
+                                    log_dict[f"physical_parameters/tire_{tire_idx}/R"] = tire.R.item()
+                
+                log_writer.log(log_dict, step=curr_iter, commit=True)
 
             # Accumulate metrics
             # TODO (pkarkus) remove losses and handle everything inside metrics            
@@ -520,7 +636,7 @@ def train(rank, args):
         #################################
         if rank == 0 and (hyperparams["planner"] not in ["", "none"]) and (hyperparams["vis_every"] is not None and hyperparams["vis_every"] > 0 and epoch % hyperparams["vis_every"] == 0 and epoch > 0):
             # run_visualization(epoch, curr_iter, "eval", eval_dataset)
-            run_visualization(epoch, curr_iter, "eval", dataloader=eval_dataloader)
+            run_visualization(epoch, curr_iter, "eval", dataloader=eval_dataloader, agent_type_filter=hyperparams.get("vis_agent_type", None))
 
         # Waiting for process 0 to be done its evaluation and visualization.
         if torch.distributed.is_initialized() and torch.cuda.is_available():

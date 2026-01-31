@@ -10,12 +10,12 @@ from diffstack.data.trajdata_lanes import get_goal_lanes, get_lane_projection_po
 
 
 def robot_selector(element: AgentBatchElement):
-    # Find most relevant neighbor
+    # Find most relevant neighbor for planning (vehicles, bicycles, motorcycles)
     dists = []
     inds = []
     for n_i in range(len(element.neighbor_futures)):
-        # Filter vehicles
-        if element.neighbor_types_np[n_i] != AgentType.VEHICLE:
+        # Filter for ego-compatible agent types (VEHICLE, BICYCLE, MOTORCYCLE - all use unicycle dynamics)
+        if element.neighbor_types_np[n_i] not in [AgentType.VEHICLE, AgentType.BICYCLE, AgentType.MOTORCYCLE]:
             continue
 
         # Filter incomplete future

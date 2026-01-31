@@ -30,11 +30,11 @@ class Unicycle(Dynamic):
         a = u[1]
 
         mask = torch.abs(dphi) <= 1e-2
-        dphi = ~mask * dphi + (mask) * 1
+        omega_safe = torch.where(mask, torch.full_like(dphi, 1e-3), dphi)
 
         phi_p_omega_dt = phi + dphi * self.dt
-        dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / dphi
-        dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / dphi
+        dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / omega_safe
+        dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / omega_safe
 
         d1 = torch.stack([(x_p
                            + (a / dphi) * dcos_domega
@@ -100,11 +100,11 @@ class Unicycle(Dynamic):
         a = u[1]
 
         mask = torch.abs(dphi) <= 1e-2
-        dphi = ~mask * dphi + (mask) * 1
+        omega_safe = torch.where(mask, torch.full_like(dphi, 1e-3), dphi)
 
         phi_p_omega_dt = phi + dphi * self.dt
-        dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / dphi
-        dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / dphi
+        dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / omega_safe
+        dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / omega_safe
 
         F[..., 0, 0] = ((v / dphi) * torch.cos(phi_p_omega_dt) * self.dt
                         - (v / dphi) * dsin_domega
@@ -154,11 +154,11 @@ class Unicycle(Dynamic):
         a = u[1]
 
         mask = torch.abs(dphi) <= 1e-2
-        dphi = ~mask * dphi + (mask) * 1
+        omega_safe = torch.where(mask, torch.full_like(dphi, 1e-3), dphi)
 
         phi_p_omega_dt = phi + dphi * self.dt
-        dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / dphi
-        dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / dphi
+        dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / omega_safe
+        dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / omega_safe
 
         F[..., 0, 0] = one
         F[..., 1, 1] = one

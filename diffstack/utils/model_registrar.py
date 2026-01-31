@@ -73,7 +73,7 @@ class ModelRegistrar(nn.Module):
         # Same can happend with `model` which reqires the original trajectron++ code to be in the path.
         # sys.path.append('./trajectron/trajectron')
         file_path = os.path.expanduser(file_path)
-        new_model_dict = torch.load(file_path, map_location=self.device)
+        new_model_dict = torch.load(file_path, map_location=self.device, weights_only=False)
         
         # Selectively update parameters
         for k in new_model_dict:

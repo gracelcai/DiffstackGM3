@@ -27,7 +27,7 @@ def get_cost_object(plan_cost_mode, control_limits, is_trainable, device):
     elif plan_cost_mode == 'corl_default_angle_fix':   # fixed angle wrap
         cost_class = LinearCost1
         cost_kwargs = dict(
-            theta=torch.from_numpy(np.array([0.3, 0.3, 0.5, 1.0, 20.0])).float().to(device),
+            theta=torch.from_numpy(np.array([0.3, 0.3, 8.0, 1.0, 10.0])).float().to(device),
             control_limits=control_limits,
             )
     else:

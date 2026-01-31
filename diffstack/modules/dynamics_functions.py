@@ -31,7 +31,10 @@ class ExtendedUnicycleDynamics(LinearizedDynamics):
         #                         v], dim=-1)
 
         mask = torch.abs(omega) <= 1e-2
-        omega = ~mask * omega + mask * 1e-2    # TODO why 1? shouldnt it be 0? i guess doesnt matter because we will not use it
+        # For small omega, don't clamp to 0.01 - use the limit case formula (d2) instead
+        # Clamping forced unwanted turns when trajectory should be straight
+        # omega = ~mask * omega + mask * 1e-2    # OLD: forced omega to 0.01 causing spurious turns
+        omega_safe = torch.where(~mask, omega, 1e-2)  # Only use safe value for division, but keep original for masking
 
         phi_p_omega_dt = angle_wrap(phi + omega * dt)
 
@@ -39,9 +42,9 @@ class ExtendedUnicycleDynamics(LinearizedDynamics):
         cos_phi = torch.cos(phi)
         sin_phi_p_omega_dt = torch.sin(phi_p_omega_dt)
         cos_phi_p_omega_dt = torch.cos(phi_p_omega_dt)
-        a_over_omega = a / omega
-        dsin_domega = (sin_phi_p_omega_dt - sin_phi) / omega
-        dcos_domega = (cos_phi_p_omega_dt - cos_phi) / omega
+        a_over_omega = a / omega_safe
+        dsin_domega = (sin_phi_p_omega_dt - sin_phi) / omega_safe
+        dcos_domega = (cos_phi_p_omega_dt - cos_phi) / omega_safe
 
         with torch.no_grad():
             # "This function cannot be differentiated "
@@ -66,8 +69,8 @@ class ExtendedUnicycleDynamics(LinearizedDynamics):
         if return_grad:
             one = torch.ones_like(x_p)
             zero = torch.zeros_like(x_p)
-            a_over_omega2 = a_over_omega / omega
-            v_over_omega = v / omega
+            a_over_omega2 = a_over_omega / omega_safe
+            v_over_omega = v / omega_safe
 
             # derivatives wrt. state dimensions
             g_state1 = torch.stack([
@@ -80,7 +83,7 @@ class ExtendedUnicycleDynamics(LinearizedDynamics):
                     zero], axis=-1),
                 torch.stack([
                     dsin_domega, 
-                    (cos_phi - cos_phi_p_omega_dt) / omega, 
+                    (cos_phi - cos_phi_p_omega_dt) / omega_safe, 
                     zero, 
                     one], axis=-1),
             ], axis=-1)  # ..., 4, 4
@@ -93,8 +96,8 @@ class ExtendedUnicycleDynamics(LinearizedDynamics):
                     one * dt, 
                     zero], axis=-1),
                 torch.stack([
-                    (dcos_domega + dt * sin_phi_p_omega_dt) / omega, 
-                    (dsin_domega - dt * cos_phi_p_omega_dt) / omega, 
+                    (dcos_domega + dt * sin_phi_p_omega_dt) / omega_safe, 
+                    (dsin_domega - dt * cos_phi_p_omega_dt) / omega_safe, 
                     zero,
                     one * dt], axis=-1),        
 
@@ -252,20 +255,20 @@ def extended_unicycle_dyn_fn(x: Union[torch.Tensor, np.ndarray],
                             v], dim=-1)
 
     mask = torch.abs(dphi) <= 1e-2
-    dphi = ~mask * dphi + mask * 1
+    omega_safe = torch.where(mask, torch.full_like(dphi, 1e-3), dphi)
 
     phi_p_omega_dt = angle_wrap(phi + dphi * dt)
-    dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / dphi
-    dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / dphi
+    dsin_domega = (torch.sin(phi_p_omega_dt) - torch.sin(phi)) / omega_safe
+    dcos_domega = (torch.cos(phi_p_omega_dt) - torch.cos(phi)) / omega_safe
 
     d1 = torch.stack([(x_p
-                        + (a / dphi) * dcos_domega
+                        + (a / omega_safe) * dcos_domega
                         + v * dsin_domega
-                        + (a / dphi) * torch.sin(phi_p_omega_dt) * dt),
+                        + (a / omega_safe) * torch.sin(phi_p_omega_dt) * dt),
                         (y_p
                         - v * dcos_domega
-                        + (a / dphi) * dsin_domega
-                        - (a / dphi) * torch.cos(phi_p_omega_dt) * dt),
+                        + (a / omega_safe) * dsin_domega
+                        - (a / omega_safe) * torch.cos(phi_p_omega_dt) * dt),
                         phi_p_omega_dt,
                         v + a * dt], dim=-1)
     d2 = torch.stack([x_p + v * torch.cos(phi) * dt + (a / 2) * torch.cos(phi) * dt ** 2,

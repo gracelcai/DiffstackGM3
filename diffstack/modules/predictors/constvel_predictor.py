@@ -8,6 +8,8 @@ from mpc import util as mpc_util
 
 from diffstack.modules.module import Module, DataFormat, RunMode
 from diffstack.modules.dynamics_functions import ExtendedUnicycleDynamics
+from diffstack.modules.gm3_dynamics_functions import GM3Dynamics
+from diffstack.modules.gm3.typical_vehicles import create_bicycle
 from diffstack.modules.predictors.trajectron_utils.model.components import GMM2D
 from diffstack.utils.pred_utils import compute_prediction_metrics
 
@@ -26,7 +28,14 @@ class ConstVelPredictor(Module):
                  device):
         super().__init__(model_registrar, hyperparams, log_writer, device)
 
-        self.dyn_obj = ExtendedUnicycleDynamics(dt=self.hyperparams['dt'])
+        # Dynamics - configurable via --dynamics_model argument
+        dynamics_model = hyperparams.get('dynamics_model', 'unicycle')
+        if dynamics_model == 'gm3':
+            vehicle = create_bicycle()
+            vehicle = vehicle.to(self.device)  # Move vehicle to device
+            self.dyn_obj = GM3Dynamics(dt=self.hyperparams['dt'], vehicle=vehicle)
+        else:  # unicycle (default)
+            self.dyn_obj = ExtendedUnicycleDynamics(dt=self.hyperparams['dt'])
 
     def train(self, inputs: Dict) -> Dict:
         outputs = self.infer(inputs)
