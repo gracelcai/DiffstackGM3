@@ -144,10 +144,15 @@ class TireTorch(nn.Module):
         # 4. Smooth total slip calculation
         eps_sigma = torch.tensor(1e-8, dtype=dtype, device=device)
         sigma = torch.sqrt(sigma_x**2 + sigma_y**2 + eps_sigma)
-        sigma_sl = 1.0 / torch.sqrt(theta_y_star**2 + eps_sigma)
+        
+        # Clamp theta_y_star to prevent extreme values
+        theta_y_star_clamped = torch.clamp(theta_y_star, min=-1000.0, max=1000.0)
+        sigma_sl = 1.0 / torch.sqrt(theta_y_star_clamped**2 + eps_sigma)
         
         # 5. Critical point transition between adhesion and sliding
-        t = theta_y_star * sigma
+        t = theta_y_star_clamped * sigma
+        # Clamp t to prevent numerical instability in polynomial
+        t = torch.clamp(t, min=-100.0, max=100.0)
         F_adhesion = mu * Fz_clamped * t * (3 - 3 * t + t**2)
         F_sliding = mu * Fz_clamped
         
@@ -157,7 +162,12 @@ class TireTorch(nn.Module):
         F_total = (1 - gate) * F_adhesion + gate * F_sliding
 
         # 6. Smooth force components
-        inv_sigma = 1.0 / sigma
+        # Use safer division that handles small sigma
+        inv_sigma = torch.where(
+            sigma > 1e-6,
+            1.0 / sigma,
+            torch.sign(sigma_x + 1e-12) / 1e-6  # Use sign of sigma_x for direction
+        )
         Fx = -F_total * sigma_x * inv_sigma
         Fy = -F_total * sigma_y * inv_sigma
         
@@ -166,10 +176,21 @@ class TireTorch(nn.Module):
         Fy = torch.clamp(Fy, min=-10000, max=10000)
         
         # 7. Smooth Self-Aligning Torque
-        Mz_val = -mu * Fz_clamped * a * theta_y_star * sigma_y * (1 - 3*t + 3*t**2 - t**3)
+        Mz_val = -mu * Fz_clamped * a * theta_y_star_clamped * sigma_y * (1 - 3*t + 3*t**2 - t**3)
         # Only apply Mz during adhesion (smoothly)
         Mz = (1 - gate) * Mz_val 
         Mz = torch.clamp(Mz, min=-1000, max=1000)
+        
+        # Final safety check for NaN in outputs
+        if torch.isnan(Fx).any() or torch.isnan(Fy).any() or torch.isnan(Mz).any():
+            print(f"[TireTorch.brush_tire_forces] NaN detected in output forces!")
+            print(f"  sigma_x={sigma_x}, sigma_y={sigma_y}, sigma={sigma}")
+            print(f"  Fz_clamped={Fz_clamped}, theta_y={theta_y}, theta_y_star_clamped={theta_y_star_clamped}")
+            print(f"  t={t}, F_adhesion={F_adhesion}, F_sliding={F_sliding}, gate={gate}")
+            print(f"  F_total={F_total}, inv_sigma={inv_sigma}")
+            print(f"  mu={mu}, cp={cp}, a={a}")
+            print(f"  Fx has {torch.isnan(Fx).sum()} NaN, Fy has {torch.isnan(Fy).sum()} NaN, Mz has {torch.isnan(Mz).sum()} NaN")
+            raise ValueError("NaN in brush_tire_forces output")
         
         return Fx, Fy, Mz
     
@@ -193,11 +214,25 @@ class TireTorch(nn.Module):
             vx_tire, _ = self.body_to_tire_velocities(delta_tire, vx_body, vy_body, r_body)
             eps_vx = torch.tensor(self.EPS_VX, dtype=dtype, device=device)
             omega_tire = vx_tire / torch.maximum(self.R, eps_vx)
+        
+        # Debug: Check inputs for NaN
+        if torch.isnan(omega_tire).any() or torch.isnan(delta_tire).any():
+            print(f"[TireTorch.forward] NaN in inputs!")
+            print(f"  driven={self.driven}, steerable={self.steerable}")
+            print(f"  omega (input)={omega}, delta (input)={delta}")
+            print(f"  delta_tire={delta_tire}, omega_tire={omega_tire}")
+            if not self.driven:
+                print(f"  vx_tire={vx_tire}, R={self.R}")
+            raise ValueError("NaN in tire inputs")
 
         sigma_x, sigma_y, alpha = self.slip_calculations(vx_body, vy_body, r_body, omega_tire, delta_tire)
 
         if torch.isnan(sigma_x).any() or torch.isnan(sigma_y).any():
-            sigma_x = torch.where(torch.isnan(sigma_x), torch.tensor(0.0, dtype=dtype, device=device), sigma_x)
+            print(f"[TireTorch] NaN in slip calculations!")
+            print(f"  vx_body={vx_body}, vy_body={vy_body}, r_body={r_body}")
+            print(f"  omega_tire={omega_tire}, delta_tire={delta_tire}")
+            print(f"  sigma_x has {torch.isnan(sigma_x).sum()} NaN, sigma_y has {torch.isnan(sigma_y).sum()} NaN")
+            raise ValueError("NaN in slip calculations")
             sigma_y = torch.where(torch.isnan(sigma_y), torch.tensor(0.0, dtype=dtype, device=device), sigma_y)
         
         

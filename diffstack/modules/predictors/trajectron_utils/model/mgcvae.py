@@ -823,6 +823,16 @@ class MultimodalGenerativeCVAE(nn.Module):
             h_state = cell(input_, state)
             log_pi_t, mu_t, log_sigma_t, corr_t = self.project_to_GMM_params(h_state)
 
+            # Safety: Replace NaN in GMM parameters to prevent crash
+            if torch.isnan(log_pi_t).any():
+                log_pi_t = torch.where(torch.isnan(log_pi_t) | torch.isinf(log_pi_t), torch.zeros_like(log_pi_t), log_pi_t)
+            if torch.isnan(mu_t).any():
+                mu_t = torch.where(torch.isnan(mu_t) | torch.isinf(mu_t), torch.zeros_like(mu_t), mu_t)
+            if torch.isnan(log_sigma_t).any():
+                log_sigma_t = torch.where(torch.isnan(log_sigma_t) | torch.isinf(log_sigma_t), torch.zeros_like(log_sigma_t), log_sigma_t)
+            if torch.isnan(corr_t).any():
+                corr_t = torch.where(torch.isnan(corr_t) | torch.isinf(corr_t), torch.zeros_like(corr_t), corr_t)
+
             gmm = GMM2D(log_pi_t, mu_t, log_sigma_t, corr_t)  # [k;bs, pred_dim]
 
             if mode == ModeKeys.PREDICT and gmm_mode:

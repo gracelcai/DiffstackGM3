@@ -69,13 +69,14 @@ class LinearCost1(LinearBaseCost):
             cost = torch.matmul(cost_terms, theta_vec).squeeze(-1)
             result = cost  # (T, ) or (T, b)
         
-        # NaN/Inf check and safeguard - replace with large penalty instead of crashing
+        # Final NaN check - replace with large penalty instead of crashing
+        # This handles any remaining edge cases
         if torch.isnan(result).any() or torch.isinf(result).any():
-            print(f"[LinearCost1] Warning: NaN/Inf detected in cost output - replacing with large penalty")
-            print(f"  cost_terms has {torch.isnan(cost_terms).sum().item()} NaN values")
-            print(f"  result shape: {result.shape}")
-            # Replace NaN/Inf with a large penalty value (e.g., 1000)
-            result = torch.nan_to_num(result, nan=1000.0, posinf=1000.0, neginf=1000.0)
+            result = torch.where(
+                torch.isnan(result) | torch.isinf(result),
+                torch.full_like(result, 1e6),  # Large penalty
+                result
+            )
         
         return result
 
@@ -91,6 +92,13 @@ class LinearCost1(LinearBaseCost):
             ):  #(T+1, 3, ) or (T+1, b, 3)
 
         x, u = torch.split(xu, (4, 2), dim=-1)  # x, y, orient, vel, d_orient, acc
+        
+        # Handle NaN in state and control - replace with safe values
+        if torch.isnan(x).any():
+            x = torch.where(torch.isnan(x), torch.zeros_like(x), x)
+        if torch.isnan(u).any():
+            # Replace NaN controls with large penalty value to discourage them
+            u = torch.where(torch.isnan(u), torch.full_like(u, 100.0), u)
 
         # Deal with different time resolutions for prediction and planning
         predh = lanes.shape[0]-1

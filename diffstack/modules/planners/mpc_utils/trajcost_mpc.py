@@ -165,6 +165,11 @@ class TrajCostMPC(torch.nn.Module):
             if u.ndimension() == 2:
                 u = u.unsqueeze(1).expand(self.T, n_batch, -1).clone()
         u = u.type_as(x_init.data)
+        
+        # Safeguard: Check for NaN in initial controls
+        if torch.isnan(u).any():
+            print(f"[MPC] Warning: NaN in u_init, replacing with zeros")
+            u = torch.where(torch.isnan(u), torch.zeros_like(u), u)
 
         if self.verbose > 0:
             print('Initial mean(cost): {:.4e}'.format(
@@ -186,11 +191,18 @@ class TrajCostMPC(torch.nn.Module):
             iters = dict()
 
         n_not_improved = 0
+        n_nan_iters = 0  # Track how many iterations produce NaN
+        
         for i in range(self.lqr_iter):
             u = Variable(util.detach_maybe(u), requires_grad=True)
             # Linearize the dynamics around the current trajectory.
             x = util.get_traj(self.T, u, x_init=x_init, dynamics=dx)
-            F, f = dx.linearized(x, util.detach_maybe(u), diff=False)
+            
+            # Safety: Clamp state values to prevent numerical overflow in cost computation
+            x = torch.clamp(x, min=-1e3, max=1e3)
+            u_clamped = torch.clamp(util.detach_maybe(u), min=-1e3, max=1e3)
+            
+            F, f = dx.linearized(x, u_clamped, diff=False)
             C, c = cost.approx_quadratic(x, u, cost_inputs, diff=False)
             
             # NaN/Inf safeguard: Replace NaN/Inf in cost approximation with safe defaults
@@ -207,6 +219,15 @@ class TrajCostMPC(torch.nn.Module):
                 elif C.ndim == 2:  # [T, n_xu, n_xu]
                     for t in range(C.shape[0]):
                         C[t].diagonal().add_(0.1)
+            else:
+                # Even if no NaN, add regularization for numerical stability
+                if C.ndim == 3:  # [T, n_batch, n_xu, n_xu]
+                    for t in range(C.shape[0]):
+                        for b in range(C.shape[1]):
+                            C[t, b].diagonal().add_(0.01)
+                elif C.ndim == 2:  # [T, n_xu, n_xu]
+                    for t in range(C.shape[0]):
+                        C[t].diagonal().add_(0.01)
             
             if torch.isnan(c).any() or torch.isinf(c).any():
                 print(f"[MPC] Warning: NaN/Inf detected in cost gradient c (iteration {i})")
@@ -217,6 +238,19 @@ class TrajCostMPC(torch.nn.Module):
             x, u, back_out, for_out = self.solve_lqr_subproblem(
                 cost_inputs, x_init, C, c, F, f, cost, dx, x, u)
             # back_out, for_out = _lqr.back_out, _lqr.for_out
+            
+            # Safeguard: Check for NaN in updated controls after LQR step
+            if torch.isnan(u).any() or torch.isnan(x).any():
+                print(f"[MPC] Warning: NaN in controls/state after LQR iteration {i}")
+                print(f"  u has {torch.isnan(u).sum().item()} NaN, x has {torch.isnan(x).sum().item()} NaN")
+                # Replace NaN controls with zeros (safe fallback)
+                u = torch.where(torch.isnan(u), torch.zeros_like(u), u)
+                x = torch.where(torch.isnan(x), x_init.unsqueeze(0).expand_as(x), x)
+                # Break early if we're getting NaN - the optimization has failed
+                if i > 0:  # Allow at least one iteration before breaking
+                    print(f"[MPC] Breaking early due to NaN at iteration {i}")
+                    break
+            
             n_not_improved += 1
 
             assert x.ndimension() == 3

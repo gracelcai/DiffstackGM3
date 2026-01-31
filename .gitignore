@@ -1,5 +1,6 @@
 diffstack-env/
 data/
+slurm-*.out
 *.csv
 *.gif
 events.out.*

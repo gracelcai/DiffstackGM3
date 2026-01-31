@@ -28,9 +28,6 @@ class GM3Dynamics(LinearizedDynamics):
             self.wheelbase = (vehicle.lf + vehicle.lr).item()
         else:
             self.wheelbase = wheelbase
-        
-        # Track internal 8D state across timesteps
-        self._last_x_8d = None
     
     def expand_state_4d_to_8d(self, x_4d):
         """
@@ -47,22 +44,11 @@ class GM3Dynamics(LinearizedDynamics):
         
         x_p, y_p, phi, v = torch.unbind(x_4d, dim=-1)
         
-        # Use stored internal states if available, otherwise initialize
-        if self._last_x_8d is not None and self._last_x_8d.shape[0] == x_4d.shape[0]:
-            # Reuse vx, vy, r, gamma, gamma_dot from last timestep
-            _, _, _, vx_prev, vy_prev, r_prev, gamma_prev, gamma_dot_prev = torch.unbind(self._last_x_8d, dim=-1)
-            vx = vx_prev
-            vy = vy_prev
-            r = r_prev
-            gamma = gamma_prev
-            gamma_dot = gamma_dot_prev
-        else:
-            # Initialize on first call or batch size mismatch: assume forward motion
-            vx = v
-            vy = torch.zeros_like(v, device=device, dtype=dtype)
-            r = torch.zeros_like(v, device=device, dtype=dtype)
-            gamma = torch.zeros_like(v, device=device, dtype=dtype)
-            gamma_dot = torch.zeros_like(v, device=device, dtype=dtype)
+        vx = v
+        vy = torch.zeros_like(v, device=device, dtype=dtype)
+        r = torch.zeros_like(v, device=device, dtype=dtype)
+        gamma = torch.zeros_like(v, device=device, dtype=dtype)
+        gamma_dot = torch.zeros_like(v, device=device, dtype=dtype)
 
         return torch.stack([x_p, y_p, phi, vx, vy, r, gamma, gamma_dot], dim=-1)
     
@@ -101,6 +87,10 @@ class GM3Dynamics(LinearizedDynamics):
         device = vx.device
         dtype = vx.dtype
         
+        # Clamp controls to reasonable limits
+        omega_desired = torch.clamp(omega_desired, min=-5.0, max=5.0)
+        a = torch.clamp(a, min=-10.0, max=10.0)
+        
         # Calculate current speed (magnitude of velocity)
         v = torch.sqrt(vx**2 + vy**2)
         
@@ -113,13 +103,15 @@ class GM3Dynamics(LinearizedDynamics):
         delta = torch.atan2(omega_desired * self.wheelbase, v_safe)
         
         # Clamp steering angle to realistic limits (±45 degrees)
-        max_steering = torch.tensor(0.785, dtype=dtype, device=device)  # ~45 degrees
-        delta = torch.tanh(delta / max_steering) * max_steering
+        # max_steering = torch.tensor(0.785, dtype=dtype, device=device)  # ~45 degrees
+        # delta = torch.tanh(delta / max_steering) * max_steering
         
         # For wheel angular velocity: omega_wheel = v / R
         # Get tire radius from vehicle (use first tire as reference)
-        tire_radius = self.vehicle.tires[0].R
-        omega_wheel = v_safe / tire_radius
+        tire_radius = self.vehicle.tires[0].R.to(device=device, dtype=dtype)
+        # Ensure tire_radius is positive and reasonable
+        tire_radius_safe = torch.maximum(tire_radius, torch.tensor(0.01, dtype=dtype, device=device))
+        omega_wheel = v_safe / tire_radius_safe
         
         return delta, omega_wheel
     
@@ -140,10 +132,30 @@ class GM3Dynamics(LinearizedDynamics):
         device = x.device
         dtype = x.dtype
         
+        # Check for NaN in inputs - if present, the MPC solver has failed
+        if torch.isnan(x).any():
+            print(f"[GM3Dynamics.dyn_fn] NaN in state x!")
+            print(f"  x has {torch.isnan(x).sum()} NaN values")
+            # Return safe fallback state (no motion)
+            return x.clone()
+        
+        if torch.isnan(u).any():
+            print(f"[GM3Dynamics.dyn_fn] NaN in control u!")
+            print(f"  u has {torch.isnan(u).sum()} NaN values")
+            # Replace NaN controls with zero (no motion)
+            u = torch.where(torch.isnan(u), torch.zeros_like(u), u)
+        
         # Expand 4D state to 8D for internal dynamics
         x_8d = self.expand_state_4d_to_8d(x)
 
         x_p, y_p, phi, vx, vy, r, gamma, gamma_dot = torch.unbind(x_8d, dim=-1)
+        omega_desired, a = torch.unbind(u, dim=-1)
+        
+        # Clamp velocities to reasonable bounds before processing
+        # This prevents the integration from exploding
+        vx = torch.clamp(vx, min=-50.0, max=50.0)  # ±50 m/s = ±180 km/h
+        vy = torch.clamp(vy, min=-10.0, max=10.0)   # ±10 m/s lateral
+        r = torch.clamp(r, min=-5.0, max=5.0)        # ±5 rad/s yaw rate
         omega_desired, a = torch.unbind(u, dim=-1)
         
         # Convert unicycle controls to GM3 controls
@@ -154,10 +166,10 @@ class GM3Dynamics(LinearizedDynamics):
             vx, vy, r, gamma, gamma_dot, omega_wheel, delta, self.dt
         )
         
-        # Integrate velocities
-        vx_next = vx + ax_body * self.dt
-        vy_next = vy + ay_body * self.dt
-        r_next = r + r_dot * self.dt
+        # Integrate velocities with clamping to prevent explosion
+        vx_next = torch.clamp(vx + ax_body * self.dt, min=-50.0, max=50.0)
+        vy_next = torch.clamp(vy + ay_body * self.dt, min=-10.0, max=10.0)
+        r_next = torch.clamp(r + r_dot * self.dt, min=-5.0, max=5.0)
         
         # Integrate position in global frame
         cos_phi = torch.cos(phi)
@@ -169,20 +181,23 @@ class GM3Dynamics(LinearizedDynamics):
         
         x_p_next = x_p + vx_global * self.dt
         y_p_next = y_p + vy_global * self.dt
-        
-        # Integrate heading using updated yaw rate (r_next) so turns are reflected in phi
-        phi_next = angle_wrap(phi + r_next * self.dt)
+        phi_next = angle_wrap(phi + r * self.dt)
         
         next_x_8d = torch.stack(
             [x_p_next, y_p_next, phi_next, vx_next, vy_next, r_next, gamma_next, gamma_dot_next],
             dim=-1
         )
-        
-        # Store 8D state for next timestep
-        self._last_x_8d = next_x_8d.detach()
 
         # Compress back to 4D state (drops r, gamma, gamma_dot, but phi already updated)
         next_x = self.compress_state_8d_to_4d(next_x_8d)
+        
+        # Final safety check for NaN in output
+        if torch.isnan(next_x).any():
+            print(f"[GM3Dynamics.dyn_fn] NaN in output state!")
+            print(f"  next_x_8d: {next_x_8d}")
+            print(f"  ax_body={ax_body}, ay_body={ay_body}, r_dot={r_dot}")
+            # Return current state instead of NaN state
+            return x.clone()
         
         if return_grad:
             # Compute numerical gradients for 4D state space

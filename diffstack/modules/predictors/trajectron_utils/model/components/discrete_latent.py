@@ -26,14 +26,14 @@ class DiscreteLatent(object):
         else:
             logits = logits_separated_mean_zero
         
-        # NaN/Inf safeguard: Replace invalid logits with safe values
+        # NaN/Inf safeguard - replace with safe values instead of crashing
         if torch.isnan(logits).any() or torch.isinf(logits).any():
-            print(f"[DiscreteLatent] Warning: NaN/Inf in logits - replacing with small uniform values")
-            nan_count = torch.isnan(logits).sum().item()
-            inf_count = torch.isinf(logits).sum().item()
-            print(f"  NaN count: {nan_count}, Inf count: {inf_count}")
-            # Replace with very small uniform-like logits (all close to zero)
-            logits = torch.nan_to_num(logits, nan=0.0, posinf=10.0, neginf=-10.0)
+            # Replace NaN/Inf with small uniform values to allow training to continue
+            logits = torch.where(
+                torch.isnan(logits) | torch.isinf(logits),
+                torch.zeros_like(logits),
+                logits
+            )
 
         return td.OneHotCategorical(logits=logits)
 

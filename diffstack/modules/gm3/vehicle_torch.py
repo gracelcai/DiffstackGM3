@@ -98,12 +98,42 @@ class VehicleTorch(nn.Module):
                 numerator = L * tan_d
                 denominator = L - tire_y * tan_d
                 
-                tire_delta = torch.atan(numerator / denominator)
+                # Safeguard: prevent division by zero
+                eps_denom = torch.tensor(1e-6, dtype=dtype, device=device)
+                # Use a more robust safeguard
+                denom_abs = torch.abs(denominator)
+                denominator_safe = torch.where(
+                    denom_abs > eps_denom,
+                    denominator,
+                    torch.where(
+                        denominator >= 0,
+                        eps_denom,
+                        -eps_denom
+                    )
+                )
+                
+                tire_delta = torch.atan(numerator / denominator_safe)
+                
+                # Check for NaN
+                if torch.isnan(tire_delta).any():
+                    print(f"[VehicleTorch.apply_steering] NaN in tire_delta for tire {tire.y}")
+                    print(f"  delta_safe={delta_safe}, tan_d={tan_d}")
+                    print(f"  L={L}, tire_y={tire_y}")
+                    print(f"  numerator={numerator}, denominator={denominator}")
+                    print(f"  denominator_safe={denominator_safe}")
+                    raise ValueError("NaN in Ackermann steering calculation")
             else:
                 tire_delta = torch.tensor(0.0, dtype=dtype, device=device)
                 
             delta_list.append(tire_delta)
             
+        # Debug: Check for NaN in delta_list
+        for i, d in enumerate(delta_list):
+            if torch.isnan(d).any():
+                print(f"[VehicleTorch.apply_steering] NaN in delta_list[{i}]")
+                print(f"  Tire steerable={self.tires[i].steerable}, y={self.tires[i].y}")
+                raise ValueError(f"NaN in steering angle for tire {i}")
+        
         return delta_list
     
     def apply_lean(self, vx, r, gamma, gamma_dot, m, h_cg):
@@ -159,9 +189,13 @@ class VehicleTorch(nn.Module):
         for i, tire in enumerate(self.tires):
             Fx_tire, Fy_tire, Mz_tire, delta_tire = tire(vx, vy, r, omega, delta_list[i], gamma, Fz_list[i], self.lf + self.lr)
             
-            # (Handling NaNs as in your original code...)
-            Fx_tire = torch.nan_to_num(Fx_tire)
-            Fy_tire = torch.nan_to_num(Fy_tire)
+            # Debug: Check for NaN in tire forces
+            if torch.isnan(Fx_tire).any() or torch.isnan(Fy_tire).any():
+                print(f"[VehicleTorch] NaN detected in tire {i} forces!")
+                print(f"  Inputs: vx={vx}, vy={vy}, r={r}, omega={omega}, delta={delta_list[i]}, gamma={gamma}")
+                print(f"  Fz={Fz_list[i]}, L={self.lf + self.lr}")
+                print(f"  Fx_tire has {torch.isnan(Fx_tire).sum()} NaN, Fy_tire has {torch.isnan(Fy_tire).sum()} NaN")
+                raise ValueError(f"NaN in tire {i} forces")
             
             # Transform tire forces to body frame
             cos_d = torch.cos(delta_tire)

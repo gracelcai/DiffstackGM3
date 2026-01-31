@@ -71,5 +71,4 @@ python -m torch.distributed.run --nproc_per_node=1 ./diffstack/train.py \
     --eval_every ${EVAL_EVERY} \
     --vis_every ${VIS_EVERY} \
     --preprocess_workers=0 \
-    --vis_animate \
     ${OPTIONAL_ARGS}
