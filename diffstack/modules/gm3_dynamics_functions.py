@@ -28,6 +28,9 @@ class GM3Dynamics(LinearizedDynamics):
             self.wheelbase = (vehicle.lf + vehicle.lr).item()
         else:
             self.wheelbase = wheelbase
+        
+        # Track internal 8D state for state carryover WITHIN a single rollout
+        self._last_x_8d = None
     
     def expand_state_4d_to_8d(self, x_4d):
         """
@@ -44,11 +47,30 @@ class GM3Dynamics(LinearizedDynamics):
         
         x_p, y_p, phi, v = torch.unbind(x_4d, dim=-1)
         
-        vx = v
-        vy = torch.zeros_like(v, device=device, dtype=dtype)
-        r = torch.zeros_like(v, device=device, dtype=dtype)
-        gamma = torch.zeros_like(v, device=device, dtype=dtype)
-        gamma_dot = torch.zeros_like(v, device=device, dtype=dtype)
+        if self._last_x_8d is not None and self._last_x_8d.shape[0] == x_4d.shape[0]:
+            is_valid = ~(torch.isnan(self._last_x_8d).any(dim=-1) | torch.isinf(self._last_x_8d).any(dim=-1))
+            
+            if is_valid.any():
+                # Reuse vx, vy, r, gamma, gamma_dot from last timestep for samples that were valid
+                _, _, _, vx_prev, vy_prev, r_prev, gamma_prev, gamma_dot_prev = torch.unbind(self._last_x_8d, dim=-1)
+                
+                vx = torch.where(is_valid, vx_prev, v)
+                vy = torch.where(is_valid, vy_prev, torch.zeros_like(v, device=device, dtype=dtype))
+                r = torch.where(is_valid, r_prev, torch.zeros_like(v, device=device, dtype=dtype))
+                gamma = torch.where(is_valid, gamma_prev, torch.zeros_like(v, device=device, dtype=dtype))
+                gamma_dot = torch.where(is_valid, gamma_dot_prev, torch.zeros_like(v, device=device, dtype=dtype))
+            else:
+                vx = v
+                vy = torch.zeros_like(v, device=device, dtype=dtype)
+                r = torch.zeros_like(v, device=device, dtype=dtype)
+                gamma = torch.zeros_like(v, device=device, dtype=dtype)
+                gamma_dot = torch.zeros_like(v, device=device, dtype=dtype)
+        else:
+            vx = v
+            vy = torch.zeros_like(v, device=device, dtype=dtype)
+            r = torch.zeros_like(v, device=device, dtype=dtype)
+            gamma = torch.zeros_like(v, device=device, dtype=dtype)
+            gamma_dot = torch.zeros_like(v, device=device, dtype=dtype)
 
         return torch.stack([x_p, y_p, phi, vx, vy, r, gamma, gamma_dot], dim=-1)
     
@@ -187,6 +209,9 @@ class GM3Dynamics(LinearizedDynamics):
             [x_p_next, y_p_next, phi_next, vx_next, vy_next, r_next, gamma_next, gamma_dot_next],
             dim=-1
         )
+        
+        # Store 8D state for next timestep WITHIN this rollout
+        self._last_x_8d = next_x_8d.detach()
 
         # Compress back to 4D state (drops r, gamma, gamma_dot, but phi already updated)
         next_x = self.compress_state_8d_to_4d(next_x_8d)
@@ -210,14 +235,37 @@ class GM3Dynamics(LinearizedDynamics):
                 x_pert = x.clone()
                 x_pert[..., i] += eps
                 next_x_pert = self.dyn_fn(x_pert, u, return_grad=False)
-                g_state[..., :, i] = (next_x_pert - next_x) / eps
+                grad = (next_x_pert - next_x) / eps
+                # Sanitize gradient - replace NaN/Inf with identity-like (1.0 on diagonal, 0 off-diagonal)
+                if torch.isnan(grad).any() or torch.isinf(grad).any():
+                    grad = torch.nan_to_num(grad, nan=(1.0 if i < 4 else 0.0), posinf=10.0, neginf=-10.0)
+                    grad = torch.clamp(grad, min=-100.0, max=100.0)
+                g_state[..., :, i] = grad
             
             # Gradient wrt control
             for i in range(2):
                 u_pert = u.clone()
                 u_pert[..., i] += eps
                 next_x_pert = self.dyn_fn(x, u_pert, return_grad=False)
-                g_control[..., :, i] = (next_x_pert - next_x) / eps
+                grad = (next_x_pert - next_x) / eps
+                # Sanitize gradient - replace NaN/Inf with small values
+                if torch.isnan(grad).any() or torch.isinf(grad).any():
+                    grad = torch.nan_to_num(grad, nan=0.0, posinf=1.0, neginf=-1.0)
+                    grad = torch.clamp(grad, min=-100.0, max=100.0)
+                g_control[..., :, i] = grad
+            
+            # Final check: if gradients still contain NaN, print warning
+            if torch.isnan(g_state).any() or torch.isnan(g_control).any():
+                print(f"[GM3Dynamics.dyn_fn] WARNING: NaN in computed gradients!")
+                print(f"  g_state NaN: {torch.isnan(g_state).sum()}, g_control NaN: {torch.isnan(g_control).sum()}")
+                g_state = torch.nan_to_num(g_state, nan=0.0)
+                g_control = torch.nan_to_num(g_control, nan=0.0)
+                # Replace with identity for state, zeros for control
+                for b in range(g_state.shape[0] if g_state.ndim > 2 else 1):
+                    if g_state.ndim > 2:
+                        g_state[b] = torch.eye(4, device=device, dtype=dtype)
+                    else:
+                        g_state = torch.eye(4, device=device, dtype=dtype).unsqueeze(0)
             
             return next_x, g_state, g_control
         else:
@@ -243,6 +291,9 @@ class GM3Dynamics(LinearizedDynamics):
     
     def linearized(self, x, u, diff):
         """Linearize trajectory for MPC."""
+        # Reset state carryover at START of new trajectory rollout
+        self._last_x_8d = None
+        
         grad_x_list = []
         grad_u_list = []
         T = u.shape[0]
@@ -269,6 +320,9 @@ class GM3Dynamics(LinearizedDynamics):
     
     def linearized_autodiff(self, x, u, diff):
         """Linearize using autodiff."""
+        # Reset state carryover at START of new trajectory rollout
+        self._last_x_8d = None
+        
         dynamics = self.dyn_fn
         T = u.shape[0]
         

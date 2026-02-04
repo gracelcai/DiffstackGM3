@@ -323,7 +323,7 @@ def main():
     experiments_dir = pathlib.Path("./experiments")
     if experiments_dir.exists():
         # Search for model directories matching the dynamics model
-        pattern = f"diffstack_imptc_{args.dynamics_model}-*"
+        pattern = f"diffstack_imptc_{args.dynamics_model}_7-*"
         model_dirs = sorted(experiments_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
         if model_dirs:
             model_dir = str(model_dirs[0])

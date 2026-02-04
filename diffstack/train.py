@@ -107,7 +107,7 @@ def train(rank, args):
          'lr': plan_cost_lr}
     ]
     
-    # Add vehicle parameters (align_gain, r_damp) if using GM3 dynamics
+    # Add vehicle parameters (physical parameters + tire/dynamic coefficients) if using GM3 dynamics
     if hyperparams.get('dynamics_model') == 'gm3' and hasattr(diffstack_module, 'components'):
         planner_obj = diffstack_module.components.get('plan')
         if planner_obj is not None and hasattr(planner_obj, 'dyn_obj') and hasattr(planner_obj.dyn_obj, 'vehicle'):
@@ -396,7 +396,7 @@ def train(rank, args):
             diffstack_module.step_annealers()
                 
             # Manually fix seed
-            # set_all_seeds(100)
+            set_all_seeds(42)
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -530,6 +530,7 @@ def train(rank, args):
                             log_dict["physical_parameters/vehicle/r_damp"] = vehicle.r_damp.item()
                             log_dict["physical_parameters/vehicle/l_damp"] = vehicle.l_damp.item()
                             log_dict["physical_parameters/vehicle/Iz"] = vehicle.Iz.item()
+                            log_dict["physical_parameters/vehicle/Ix"] = vehicle.Ix.item()
                             log_dict["physical_parameters/vehicle/m"] = vehicle.m.item()
                             log_dict["physical_parameters/vehicle/lf"] = vehicle.lf.item()
                             log_dict["physical_parameters/vehicle/lr"] = vehicle.lr.item()

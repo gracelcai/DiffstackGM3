@@ -3,12 +3,18 @@
 #SBATCH --partition=gamma
 #SBATCH --qos=huge-long
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:8
+#SBATCH --gres=gpu:4
 #SBATCH --cpus-per-task=4
 #SBATCH --time=23:00:00
 
 module load Python3/3.9.16 cuda/12.8.1
 source /nfshomes/glcai/diffstack/diffstack-env/bin/activate
+
+# Optimize OpenMP threads for data loading with 4 GPUs
+export OMP_NUM_THREADS=4
+
+# Use random port for distributed training to allow multiple jobs on same node
+export MASTER_PORT=$((29500 + RANDOM % 1000))
 
 #
 # Training script for IMPTC (Intelligent Multi-Person Tracking and Control) dataset
@@ -19,11 +25,11 @@ source /nfshomes/glcai/diffstack/diffstack-env/bin/activate
 IMPTC_DATA_PATH="./data/imptc_set_03"
 
 # # Training configuration
-EXPERIMENT_NAME="diffstack_imptc_gm3"
-DYNAMICS_MODEL="gm3"
+# EXPERIMENT_NAME="diffstack_imptc_gm3"
+# DYNAMICS_MODEL="gm3"
 
-# EXPERIMENT_NAME="diffstack_imptc_unicycle"
-# DYNAMICS_MODEL="unicycle"
+EXPERIMENT_NAME="diffstack_imptc_unicycle"
+DYNAMICS_MODEL="unicycle"
 
 TRAIN_DATA="imptc-train"
 EVAL_DATA="imptc-eval"
@@ -47,7 +53,7 @@ PLAN_LOSS_SCALER2=5
 # Run training
 OPTIONAL_ARGS=${OPTIONAL_ARGS:-}
 
-python -m torch.distributed.run --nproc_per_node=1 ./diffstack/train.py \
+python -m torch.distributed.run --nproc_per_node=4 ./diffstack/train.py \
     --conf=./config/imptc_bicycle.json \
     --data_source=${DATA_SOURCE} \
     --data_loc_dict="{\"imptc\": \"${IMPTC_DATA_PATH}\"}" \

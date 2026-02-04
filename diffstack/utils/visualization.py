@@ -375,32 +375,23 @@ def create_trajectory_comparison_video(
     agent_hist = batch.agent_hist[batch_idx].cpu().numpy()
     agent_fut = batch.agent_fut[batch_idx, :, :2].cpu().numpy()
     
-    # Get current agent index in history
-    if batch.history_pad_dir == batch.history_pad_dir.AFTER:
-        agent_cur_idx = batch.agent_hist_len[batch_idx].cpu().item() - 1
-    else:
-        agent_cur_idx = -1
-    
-    # Extract plan trajectory (x, y coordinates)
-    if isinstance(plan_xu, torch.Tensor):
-        plan_traj = plan_xu[:, :2].cpu().numpy()
-    else:
-        plan_traj = plan_xu[:, :2]
-    
     # Get neighbors for context
     neighbor_hist = batch.neigh_hist[batch_idx].cpu().numpy()
     neighbor_fut = batch.neigh_fut[batch_idx].cpu().numpy()
     
-    if batch.history_pad_dir == batch.history_pad_dir.AFTER:
-        neighbor_cur_idx = batch.neigh_hist_len[batch_idx].cpu().numpy() - 1
-    else:
-        neighbor_cur_idx = np.full(neighbor_hist.shape[0], -1, dtype=int)
-    
-    robot_ind = batch.extras['robot_ind'][batch_idx].cpu().item() if isinstance(batch.extras['robot_ind'][batch_idx], torch.Tensor) else batch.extras['robot_ind'][batch_idx]
-    
+    # Build full trajectories for all agents (current agent + neighbors)
+    agent_traj = np.vstack([agent_hist[:, :2], agent_fut[:, :2]])
+    neighbor_trajs = [np.vstack([neighbor_hist[i, :, :2], neighbor_fut[i, :, :2]])
+                      for i in range(neighbor_hist.shape[0])]
+    all_trajs = [agent_traj] + neighbor_trajs
+
     # Determine plot extent based on all trajectories
-    all_x = np.concatenate([agent_hist[:, 0], agent_fut[:, 0], plan_traj[:, 0], neighbor_hist[:, :, 0].flatten()])
-    all_y = np.concatenate([agent_hist[:, 1], agent_fut[:, 1], plan_traj[:, 1], neighbor_hist[:, :, 1].flatten()])
+    all_points = np.concatenate([traj.reshape(-1, 2) for traj in all_trajs], axis=0)
+    valid_points = all_points[~np.isnan(all_points).any(axis=1)]
+    if valid_points.size == 0:
+        valid_points = np.array([[0.0, 0.0]], dtype=np.float32)
+    all_x = valid_points[:, 0]
+    all_y = valid_points[:, 1]
     
     x_min, x_max = all_x.min() - 5, all_x.max() + 5
     y_min, y_max = all_y.min() - 5, all_y.max() + 5
@@ -408,7 +399,7 @@ def create_trajectory_comparison_video(
     # Total time steps: history + future
     num_hist = agent_hist.shape[0]
     num_fut = agent_fut.shape[0]
-    total_steps = num_hist + num_fut + num_fut  # extra future steps for predictions
+    total_steps = num_hist + num_fut
     
     fig, ax = plt.subplots(figsize=figsize)
     
@@ -444,40 +435,17 @@ def create_trajectory_comparison_video(
     else:
         print(f"[Map Debug] No maps in batch (hasattr: {hasattr(batch, 'maps')}, maps is not None: {getattr(batch, 'maps', None) is not None})")
     
-    # Plot reference trajectories (static)
-    ax.plot(agent_fut[:, 0], agent_fut[:, 1], 'v--', color='gray', 
-           linewidth=1, alpha=0.3, label='Full GT Future (reference)', markersize=3)
-    
-    # Plot neighbors for context (static)
-    if robot_ind >= 0:
-        ego_hist = neighbor_hist[int(robot_ind)]
-        ego_fut = neighbor_fut[int(robot_ind)]
-        ax.plot(ego_hist[:, 0], ego_hist[:, 1], 'o--', color='olive', 
-               linewidth=1.5, label='Ego History', alpha=0.7)
-        ax.plot(ego_fut[:, 0], ego_fut[:, 1], 's--', color='darkgreen', 
-               linewidth=1.5, label='Ego GT Future', alpha=0.7)
-    
-    neighbor_indices = [i for i in range(neighbor_hist.shape[0]) if i != robot_ind and i >= 0]
-    if len(neighbor_indices) > 0:
-        for n_idx in neighbor_indices[:3]:  # Limit to 3 neighbors for clarity
-            n_idx = int(n_idx)
-            ax.plot(neighbor_hist[n_idx, :, 0], neighbor_hist[n_idx, :, 1], 
-                   'o--', color='olive', linewidth=1, alpha=0.4)
-            ax.plot(neighbor_fut[n_idx, :, 0], neighbor_fut[n_idx, :, 1], 
-                   's--', color='darkgreen', linewidth=1, alpha=0.4)
-    
-    # Initialize dynamic line objects for efficient updates
-    hist_line, = ax.plot([], [], 'o-', color='orange', linewidth=2, label='History', markersize=4)
-    gt_fut_line, = ax.plot([], [], 's-', color='violet', linewidth=2, label='GT Future', markersize=4)
-    pred_line, = ax.plot([], [], '^-', color='blue', linewidth=2.5, label='Predicted Trajectory', 
-                         markersize=5, alpha=0.8)
-    
-    # Initialize scatter plots for current positions
-    hist_scatter = ax.scatter([], [], color='orangered', s=150, marker='o', label='Current (agent)',
-                             zorder=5, edgecolors='black', linewidth=2)
-    gt_fut_scatter = ax.scatter([], [], color='violet', s=100, marker='s', zorder=4)
-    pred_scatter = ax.scatter([], [], color='blue', s=100, marker='^', zorder=4, 
-                             edgecolors='darkblue', linewidth=1)
+        # Initialize dynamic line objects for efficient updates (all agents)
+        agent_lines = []
+        agent_scatters = []
+        for idx in range(len(all_trajs)):
+         is_current = idx == 0
+         color = "red" if is_current else "black"
+         label = "Current Agent" if is_current else ("Other Agents" if idx == 1 else "_nolegend_")
+         line, = ax.plot([], [], '-', color=color, linewidth=2.5 if is_current else 1.5, label=label)
+         scatter = ax.scatter([], [], color=color, s=140 if is_current else 90, zorder=5)
+         agent_lines.append(line)
+         agent_scatters.append(scatter)
     
     title_text = ax.text(0.5, 0.98, '', transform=ax.transAxes, ha='center', va='top',
                         fontsize=11, bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
@@ -486,47 +454,38 @@ def create_trajectory_comparison_video(
     
     def init():
         """Initialize animation frame"""
-        hist_line.set_data([], [])
-        gt_fut_line.set_data([], [])
-        pred_line.set_data([], [])
-        hist_scatter.set_offsets(np.empty((0, 2)))
-        gt_fut_scatter.set_offsets(np.empty((0, 2)))
-        pred_scatter.set_offsets(np.empty((0, 2)))
+        for line in agent_lines:
+            line.set_data([], [])
+        for scatter in agent_scatters:
+            scatter.set_offsets(np.empty((0, 2)))
         title_text.set_text('')
-        return hist_line, gt_fut_line, pred_line, hist_scatter, gt_fut_scatter, pred_scatter, title_text
+        return (*agent_lines, *agent_scatters, title_text)
     
     def animate(frame):
         """Update animation frame"""
-        # Show history up to current time
-        current_hist_idx = min(frame, num_hist - 1)
-        
-        # Update historical trajectory
-        hist_line.set_data(agent_hist[:current_hist_idx+1, 0], agent_hist[:current_hist_idx+1, 1])
-        hist_scatter.set_offsets(agent_hist[[current_hist_idx]])
-        
-        # Update future trajectories when past history
-        if frame >= num_hist:
-            future_idx = min(frame - num_hist, num_fut - 1)
-            
-            # Ground truth future
-            combined_gt = np.vstack([agent_hist[[current_hist_idx]], agent_fut[:future_idx+1]])
-            gt_fut_line.set_data(combined_gt[:, 0], combined_gt[:, 1])
-            gt_fut_scatter.set_offsets(agent_fut[[future_idx]])
-            
-            # Predicted trajectory
-            combined_pred = np.vstack([agent_hist[[current_hist_idx]], plan_traj[:future_idx+1]])
-            pred_line.set_data(combined_pred[:, 0], combined_pred[:, 1])
-            pred_scatter.set_offsets(plan_traj[[future_idx]])
-        else:
-            gt_fut_line.set_data([], [])
-            pred_line.set_data([], [])
-            gt_fut_scatter.set_offsets(np.empty((0, 2)))
-            pred_scatter.set_offsets(np.empty((0, 2)))
-        
+        current_idx = min(frame, total_steps - 1)
+
+        for idx, traj in enumerate(all_trajs):
+            if traj.shape[0] == 0:
+                agent_lines[idx].set_data([], [])
+                agent_scatters[idx].set_offsets(np.empty((0, 2)))
+                continue
+
+            sub_traj = traj[:current_idx + 1]
+            valid_mask = ~np.isnan(sub_traj).any(axis=1)
+            sub_traj = sub_traj[valid_mask]
+
+            if sub_traj.shape[0] > 0:
+                agent_lines[idx].set_data(sub_traj[:, 0], sub_traj[:, 1])
+                agent_scatters[idx].set_offsets(sub_traj[[-1]])
+            else:
+                agent_lines[idx].set_data([], [])
+                agent_scatters[idx].set_offsets(np.empty((0, 2)))
+
         # Update title
-        title_text.set_text(f"{str(agent_type)}/{agent_name} - Frame {frame}/{total_steps}")
-        
-        return hist_line, gt_fut_line, pred_line, hist_scatter, gt_fut_scatter, pred_scatter, title_text
+        title_text.set_text(f"{str(agent_type)}/{agent_name} - Frame {frame + 1}/{total_steps}")
+
+        return (*agent_lines, *agent_scatters, title_text)
     
     # Create animation with efficient blit updates
     anim = FuncAnimation(fig, animate, init_func=init, frames=total_steps, 

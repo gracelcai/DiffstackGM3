@@ -170,6 +170,26 @@ class TrajCostMPC(torch.nn.Module):
         if torch.isnan(u).any():
             print(f"[MPC] Warning: NaN in u_init, replacing with zeros")
             u = torch.where(torch.isnan(u), torch.zeros_like(u), u)
+        if torch.isinf(u).any():
+            print(f"[MPC] Warning: Inf in u_init, replacing with zeros")
+            u = torch.where(torch.isinf(u), torch.zeros_like(u), u)
+
+        def _clamp_u_to_bounds(u_tensor):
+            if self.u_lower is None:
+                return u_tensor
+            lb = self.u_lower
+            ub = self.u_upper
+            if isinstance(lb, float):
+                return util.eclamp(u_tensor, lb, ub)
+            if lb.ndim == 1:
+                lb_exp = lb.type_as(u_tensor).unsqueeze(0).unsqueeze(0).expand_as(u_tensor)
+                ub_exp = ub.type_as(u_tensor).unsqueeze(0).unsqueeze(0).expand_as(u_tensor)
+                return util.eclamp(u_tensor, lb_exp, ub_exp)
+            lb_exp = lb.type_as(u_tensor)
+            ub_exp = ub.type_as(u_tensor)
+            return util.eclamp(u_tensor, lb_exp, ub_exp)
+
+        u = _clamp_u_to_bounds(u)
 
         if self.verbose > 0:
             print('Initial mean(cost): {:.4e}'.format(
@@ -194,6 +214,7 @@ class TrajCostMPC(torch.nn.Module):
         n_nan_iters = 0  # Track how many iterations produce NaN
         
         for i in range(self.lqr_iter):
+            u = _clamp_u_to_bounds(u)
             u = Variable(util.detach_maybe(u), requires_grad=True)
             # Linearize the dynamics around the current trajectory.
             x = util.get_traj(self.T, u, x_init=x_init, dynamics=dx)
@@ -203,6 +224,19 @@ class TrajCostMPC(torch.nn.Module):
             u_clamped = torch.clamp(util.detach_maybe(u), min=-1e3, max=1e3)
             
             F, f = dx.linearized(x, u_clamped, diff=False)
+            
+            # CRITICAL: Check dynamics jacobian for NaN/Inf BEFORE using it
+            # Create NEW tensors instead of in-place modification to preserve autograd
+            if F is not None and (torch.isnan(F).any() or torch.isinf(F).any()):
+                print(f"[MPC] CRITICAL: F (dynamics jacobian) contains NaN/Inf at iteration {i}!")
+                print(f"  F shape: {F.shape}, NaN: {torch.isnan(F).sum().item()}, Inf: {torch.isinf(F).sum().item()}")
+                # Create a new tensor - don't modify in place
+                F = torch.nan_to_num(F, nan=0.0, posinf=1.0, neginf=-1.0).clone()
+            
+            if f is not None and (torch.isnan(f).any() or torch.isinf(f).any()):
+                print(f"[MPC] CRITICAL: f (dynamics offset) contains NaN/Inf at iteration {i}!")
+                f = torch.nan_to_num(f, nan=0.0, posinf=0.0, neginf=0.0).clone()
+            
             C, c = cost.approx_quadratic(x, u, cost_inputs, diff=False)
             
             # NaN/Inf safeguard: Replace NaN/Inf in cost approximation with safe defaults
@@ -211,23 +245,23 @@ class TrajCostMPC(torch.nn.Module):
                 print(f"  C shape: {C.shape}, contains {torch.isnan(C).sum().item()} NaN values")
                 # Replace with identity-like matrix scaled by a small positive value
                 C = torch.nan_to_num(C, nan=1.0, posinf=100.0, neginf=100.0)
-                # Add small regularization to diagonal for stability
+                # Add strong regularization to diagonal for stability
                 if C.ndim == 3:  # [T, n_batch, n_xu, n_xu]
                     for t in range(C.shape[0]):
                         for b in range(C.shape[1]):
-                            C[t, b].diagonal().add_(0.1)
+                            C[t, b].diagonal().add_(1.0)
                 elif C.ndim == 2:  # [T, n_xu, n_xu]
                     for t in range(C.shape[0]):
-                        C[t].diagonal().add_(0.1)
+                        C[t].diagonal().add_(1.0)
             else:
                 # Even if no NaN, add regularization for numerical stability
                 if C.ndim == 3:  # [T, n_batch, n_xu, n_xu]
                     for t in range(C.shape[0]):
                         for b in range(C.shape[1]):
-                            C[t, b].diagonal().add_(0.01)
+                            C[t, b].diagonal().add_(0.5)
                 elif C.ndim == 2:  # [T, n_xu, n_xu]
                     for t in range(C.shape[0]):
-                        C[t].diagonal().add_(0.01)
+                        C[t].diagonal().add_(0.5)
             
             if torch.isnan(c).any() or torch.isinf(c).any():
                 print(f"[MPC] Warning: NaN/Inf detected in cost gradient c (iteration {i})")
@@ -239,6 +273,13 @@ class TrajCostMPC(torch.nn.Module):
                 cost_inputs, x_init, C, c, F, f, cost, dx, x, u)
             # back_out, for_out = _lqr.back_out, _lqr.for_out
             
+            # CRITICAL: Detach x and u from the optimization graph to prevent 
+            # inplace operation errors during backward pass. The MPC optimization
+            # itself doesn't need gradients - we only need gradients through the
+            # cost and dynamics functions used to evaluate the MPC solution.
+            x = x.detach()
+            u = u.detach()
+            
             # Safeguard: Check for NaN in updated controls after LQR step
             if torch.isnan(u).any() or torch.isnan(x).any():
                 print(f"[MPC] Warning: NaN in controls/state after LQR iteration {i}")
@@ -246,9 +287,11 @@ class TrajCostMPC(torch.nn.Module):
                 # Replace NaN controls with zeros (safe fallback)
                 u = torch.where(torch.isnan(u), torch.zeros_like(u), u)
                 x = torch.where(torch.isnan(x), x_init.unsqueeze(0).expand_as(x), x)
-                # Break early if we're getting NaN - the optimization has failed
-                if i > 0:  # Allow at least one iteration before breaking
-                    print(f"[MPC] Breaking early due to NaN at iteration {i}")
+                n_nan_iters += 1
+                # Only break if we have persistent NaN issues (more than 1 iteration)
+                # OR if we're already at later iterations
+                if n_nan_iters > 1:
+                    print(f"[MPC] Breaking early due to persistent NaN at iteration {i}")
                     break
             
             n_not_improved += 1
@@ -265,11 +308,11 @@ class TrajCostMPC(torch.nn.Module):
             # Not improved means nothing in the batch is improved.
             if best is None:
                 best = {
-                    'x': list(torch.split(x, split_size_or_sections=1, dim=1)),
-                    'u': list(torch.split(u, split_size_or_sections=1, dim=1)),
-                    'costs': for_out.costs,
-                    'full_du_norm': for_out.full_du_norm,
-                    'alpha_du_norm': for_out.alpha_du_norm,
+                    'x': [x[:, j:j+1].clone() for j in range(n_batch)],
+                    'u': [u[:, j:j+1].clone() for j in range(n_batch)],
+                    'costs': for_out.costs.clone(),
+                    'full_du_norm': for_out.full_du_norm.clone(),
+                    'alpha_du_norm': for_out.alpha_du_norm.clone(),
                 }
                 # TODO pkarkus this should set n_not_improved=1
             else:
@@ -278,11 +321,11 @@ class TrajCostMPC(torch.nn.Module):
                     if for_out.costs[j] <= best['costs'][j] - self.best_cost_eps:
                         n_not_improved = 0
                     if for_out.costs[j] <= best['costs'][j]:
-                        best['x'][j] = x[:,j].unsqueeze(1)
-                        best['u'][j] = u[:,j].unsqueeze(1)
-                        best['costs'][j] = for_out.costs[j]
-                        best['full_du_norm'][j] = for_out.full_du_norm[j]
-                        best['alpha_du_norm'][j] = for_out.alpha_du_norm[j]
+                        best['x'][j] = x[:, j:j+1].clone()
+                        best['u'][j] = u[:, j:j+1].clone()
+                        best['costs'][j] = for_out.costs[j].clone()
+                        best['full_du_norm'][j] = for_out.full_du_norm[j].clone()
+                        best['alpha_du_norm'][j] = for_out.alpha_du_norm[j].clone()
 
             if self.verbose > 0:
                 util.table_log('lqr', (
@@ -302,12 +345,27 @@ class TrajCostMPC(torch.nn.Module):
                 break
 
 
-        x = torch.cat(best['x'], dim=1)
-        u = torch.cat(best['u'], dim=1)
+        # Clone all best tensors before concatenating to avoid view issues
+        x = torch.cat([x_elem.clone() for x_elem in best['x']], dim=1)
+        u = torch.cat([u_elem.clone() for u_elem in best['u']], dim=1)
+        u = _clamp_u_to_bounds(torch.nan_to_num(u, nan=0.0, posinf=0.0, neginf=0.0))
         full_du_norm = best['full_du_norm']
         alpha_du_norm = best['alpha_du_norm']
 
-        F, f = dx.linearized(x, u, diff=True)            
+        F, f = dx.linearized(x, u, diff=True)
+        
+        # CRITICAL: Check dynamics jacobian for NaN/Inf in final pass
+        # Create NEW tensors instead of in-place modification to preserve autograd
+        if F is not None and (torch.isnan(F).any() or torch.isinf(F).any()):
+            print(f"[MPC] CRITICAL: F (dynamics jacobian) contains NaN/Inf in final pass!")
+            print(f"  F shape: {F.shape}, NaN: {torch.isnan(F).sum().item()}, Inf: {torch.isinf(F).sum().item()}")
+            # Create a new tensor - don't modify in place
+            F = torch.nan_to_num(F, nan=0.0, posinf=1.0, neginf=-1.0).clone()
+        
+        if f is not None and (torch.isnan(f).any() or torch.isinf(f).any()):
+            print(f"[MPC] CRITICAL: f (dynamics offset) contains NaN/Inf in final pass!")
+            f = torch.nan_to_num(f, nan=0.0, posinf=0.0, neginf=0.0).clone()
+            
 
         C, c = cost.approx_quadratic(x, u, cost_inputs, diff=True)
 

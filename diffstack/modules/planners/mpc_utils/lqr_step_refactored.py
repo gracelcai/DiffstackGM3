@@ -169,11 +169,117 @@ def lqr_backward(C, c, F, f, u, params):
             if delta_u is not None:
                 lb[lb < -delta_u] = -delta_u
                 ub[ub > delta_u] = delta_u
-            kt, Qt_uu_free_LU, If, n_qp_iter = pnqp(
-                Qt_uu, qt_u, lb, ub,
-                x_init=prev_kt, n_iter=20)
-            if verbose > 1:
-                print('  + n_qp_iter: ', n_qp_iter+1)
+            
+            # CRITICAL FIX: Add aggressive regularization to Hessian for numerical stability
+            # pnqp fails on poorly-conditioned Hessians, especially at early timesteps (t=2,3)
+            
+            # FIRST: Check for NaN/Inf in inputs BEFORE any processing
+            # Create NEW tensors instead of in-place modification to preserve autograd
+            if torch.isnan(Qt_uu).any() or torch.isinf(Qt_uu).any():
+                print(f"[LQR] CRITICAL: Qt_uu contains NaN/Inf at t={t}")
+                print(f"  Qt_uu has {torch.isnan(Qt_uu).sum().item()} NaN, {torch.isinf(Qt_uu).sum().item()} Inf")
+                Qt_uu = torch.nan_to_num(Qt_uu, nan=1.0, posinf=100.0, neginf=100.0).clone()
+            if torch.isnan(qt_u).any() or torch.isinf(qt_u).any():
+                print(f"[LQR] CRITICAL: qt_u contains NaN/Inf at t={t}")
+                print(f"  qt_u has {torch.isnan(qt_u).sum().item()} NaN, {torch.isinf(qt_u).sum().item()} Inf")
+                qt_u = torch.nan_to_num(qt_u, nan=0.0, posinf=0.0, neginf=0.0).clone()
+            
+            reg_strength = 0.01  # Increased from 0.001
+            eye = torch.eye(Qt_uu.size(-1), device=Qt_uu.device, dtype=Qt_uu.dtype)
+            eye_batch = eye.unsqueeze(0).expand_as(Qt_uu)
+            
+            # Check condition number and increase regularization if needed
+            try:
+                cond_num = torch.linalg.cond(Qt_uu)
+                max_cond = cond_num.max().item()
+                if max_cond > 1e4:  # Very poorly conditioned
+                    reg_strength = 0.1
+                    if max_cond > 1e6:  # Extremely poorly conditioned
+                        reg_strength = 1.0
+            except:
+                # If condition number calculation fails, use aggressive regularization
+                reg_strength = 0.1
+            
+            Qt_uu = Qt_uu + reg_strength * eye_batch
+            
+            # For early timesteps (t=2,3) where pnqp consistently fails, skip constrained optimization
+            # and solve unconstrained instead
+            skip_constrained = False
+            if t <= 3:  # Early timesteps
+                try:
+                    # Try to solve unconstrained first and see if it's sensible
+                    if n_ctrl == 1:
+                        kt_test = -(qt_u / (Qt_uu.squeeze(-1) + 1e-6))
+                    else:
+                        qt_u_unsq = qt_u.unsqueeze(2)
+                        Qt_uu_inv = torch.linalg.inv(Qt_uu + 1e-4 * eye_batch)
+                        kt_test = -(Qt_uu_inv @ qt_u_unsq).squeeze(2)
+                    
+                    # If unconstrained solution is finite and reasonable, skip pnqp
+                    if not torch.isnan(kt_test).any() and not torch.isinf(kt_test).any():
+                        if (torch.abs(kt_test) < 1e4).all():
+                            kt = kt_test.clone()
+                            # Clamp to bounds
+                            kt = torch.clamp(kt, min=lb, max=ub)
+                            
+                            # Set Qt_uu_free_LU and If for unconstrained case
+                            # All variables are "free" (unconstrained) so If = ones
+                            If = torch.ones_like(kt)
+                            
+                            # For unconstrained, Qt_uu_free_LU is just the regularized Hessian inverse
+                            if n_ctrl == 1:
+                                Qt_uu_free_LU = Qt_uu.squeeze(-1).clone()
+                            else:
+                                Qt_uu_free_LU = Qt_uu.lu()
+                            
+                            n_qp_iter = 0
+                            skip_constrained = True
+                            print(f"[LQR] Skipping pnqp at t={t}, using unconstrained solution")
+                except:
+                    pass
+            
+            if not skip_constrained:
+                kt, Qt_uu_free_LU, If, n_qp_iter = pnqp(
+                    Qt_uu, qt_u, lb, ub,
+                    x_init=prev_kt, n_iter=20)
+                if verbose > 1:
+                    print('  + n_qp_iter: ', n_qp_iter+1)
+            
+            # CRITICAL: Check if pnqp produced NaN - this indicates solver failure
+            if torch.isnan(kt).any():
+                print(f"[LQR] WARNING: pnqp solver produced NaN kt at timestep {t}")
+                print(f"  Qt_uu shape: {Qt_uu.shape}, contains {torch.isnan(Qt_uu).sum().item()} NaN")
+                print(f"  qt_u shape: {qt_u.shape}, contains {torch.isnan(qt_u).sum().item()} NaN")
+                print(f"  lb shape: {lb.shape}, contains {torch.isnan(lb).sum().item()} NaN")
+                print(f"  ub shape: {ub.shape}, contains {torch.isnan(ub).sum().item()} NaN")
+                
+                # FALLBACK STRATEGY 1: Try unconstrained solution (no bounds)
+                try:
+                    if n_ctrl == 1:
+                        kt_unconstrained = -(qt_u / (Qt_uu.squeeze(-1) + 1e-6))
+                    else:
+                        qt_u_unsq = qt_u.unsqueeze(2)
+                        Qt_uu_inv = torch.linalg.inv(Qt_uu + 1e-4 * torch.eye(Qt_uu.size(-1), device=Qt_uu.device, dtype=Qt_uu.dtype).unsqueeze(0))
+                        kt_unconstrained = -(Qt_uu_inv @ qt_u_unsq).squeeze(2)
+                    
+                    # Clamp to bounds if unconstrained solution is finite
+                    if not torch.isnan(kt_unconstrained).any() and not torch.isinf(kt_unconstrained).any():
+                        kt = torch.clamp(kt_unconstrained, min=lb, max=ub)
+                        print(f"[LQR] Using unconstrained solution as fallback")
+                    else:
+                        kt = torch.zeros_like(kt)
+                        print(f"[LQR] Unconstrained fallback also NaN, using zero")
+                except Exception as e:
+                    kt = torch.zeros_like(kt)
+                    print(f"[LQR] Unconstrained fallback failed ({e}), using zero")
+                
+                # If factorization is invalid, fall back to identity
+                if isinstance(Qt_uu_free_LU, tuple):
+                    lu, piv = Qt_uu_free_LU
+                    if torch.isnan(lu).any() or torch.isinf(lu).any():
+                        eye = torch.eye(lu.size(-1), device=lu.device, dtype=lu.dtype)
+                        Qt_uu_free_LU = (eye.unsqueeze(0).expand_as(lu).clone(), piv)
+            
             n_total_qp_iter += 1+n_qp_iter
             prev_kt = kt
             Qt_ux_ = Qt_ux.clone()

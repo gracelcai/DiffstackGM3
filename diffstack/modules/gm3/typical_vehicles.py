@@ -65,8 +65,11 @@ def create_typical_sedan() -> VehicleTorch:
         ),
     ]
     
+    # Roll inertia (estimated for sedan)
+    Ix = m * (h_cg**2)  # kg*m^2 (simplified as point mass at CG height)
+    
     vehicle = VehicleTorch(
-        m=m, lf=lf, lr=lr, w=w, Iz=Iz, h_cg=h_cg,
+        m=m, lf=lf, lr=lr, w=w, Iz=Iz, Ix=Ix, h_cg=h_cg,
         tires=tires, can_lean=False
     )
     
@@ -129,8 +132,11 @@ def create_bicycle() -> VehicleTorch:
         ),
     ]
 
+    # Roll inertia (estimated for bicycle with rider)
+    Ix = m * (h_cg**2)  # kg*m^2 (simplified as point mass at CG height)
+    
     vehicle = VehicleTorch(
-        m=m, lf=lf, lr=lr, w=w, Iz=Iz, h_cg=h_cg,
+        m=m, lf=lf, lr=lr, w=w, Iz=Iz, Ix=Ix, h_cg=h_cg,
         tires=tires, can_lean=True
     )
     
@@ -179,8 +185,11 @@ def create_typical_suv() -> VehicleTorch:
                  gamma=0.0, steerable=False, driven=True, can_lean=False),
     ]
     
+    # Roll inertia (estimated for SUV)
+    Ix = m * (h_cg**2)  # kg*m^2 (simplified as point mass at CG height)
+    
     vehicle = VehicleTorch(
-        m=m, lf=lf, lr=lr, w=w, Iz=Iz, h_cg=h_cg,
+        m=m, lf=lf, lr=lr, w=w, Iz=Iz, Ix=Ix, h_cg=h_cg,
         tires=tires, can_lean=False
     )
     
@@ -228,8 +237,11 @@ def create_typical_sports_car() -> VehicleTorch:
                  gamma=0.0, steerable=False, driven=True, can_lean=False),
     ]
     
+    # Roll inertia (estimated for sports car)
+    Ix = m * (h_cg**2)  # kg*m^2 (simplified as point mass at CG height)
+    
     vehicle = VehicleTorch(
-        m=m, lf=lf, lr=lr, w=w, Iz=Iz, h_cg=h_cg,
+        m=m, lf=lf, lr=lr, w=w, Iz=Iz, Ix=Ix, h_cg=h_cg,
         tires=tires, can_lean=False
     )
     
@@ -277,8 +289,11 @@ def create_custom_vehicle(
                  gamma=0.0, steerable=False, driven=True, can_lean=False),
     ]
 
+    # Roll inertia (estimated from mass and CG height)
+    Ix = m * (h_cg**2)  # kg*m^2 (simplified as point mass at CG height)
+
     vehicle = VehicleTorch(
-        m=m, lf=lf, lr=lr, w=w, Iz=Iz, h_cg=h_cg,
+        m=m, lf=lf, lr=lr, w=w, Iz=Iz, Ix=Ix, h_cg=h_cg,
         tires=tires, can_lean=False
     )
     
