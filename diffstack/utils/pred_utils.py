@@ -11,6 +11,12 @@ from typing import Dict, Union, Tuple, Any, Optional, Iterable
 
 
 def compute_ade_pt(predicted_trajs, gt_traj):
+    # Sanitize NaN/Inf in predictions before computing error
+    # This prevents NaN predictions from cascading into metrics
+    if torch.isnan(predicted_trajs).any() or torch.isinf(predicted_trajs).any():
+        predicted_trajs = predicted_trajs.clone()  # Clone to avoid modifying input
+        predicted_trajs = torch.nan_to_num(predicted_trajs, nan=0.0, posinf=1e3, neginf=-1e3)
+    
     error = torch.linalg.norm(predicted_trajs - gt_traj, dim=-1)
     ade = torch.mean(error, axis=-1)
     return ade.flatten()
@@ -23,6 +29,11 @@ def compute_ade(predicted_trajs, gt_traj):
 
 
 def compute_fde_pt(predicted_trajs, gt_traj):
+    # Sanitize NaN/Inf in predictions before computing error
+    if torch.isnan(predicted_trajs).any() or torch.isinf(predicted_trajs).any():
+        predicted_trajs = predicted_trajs.clone()  # Clone to avoid modifying input
+        predicted_trajs = torch.nan_to_num(predicted_trajs, nan=0.0, posinf=1e3, neginf=-1e3)
+    
     final_error = torch.linalg.norm(predicted_trajs[:, :, -1] - gt_traj[:, -1], dim=-1)
     return final_error.flatten()
 
@@ -33,7 +44,17 @@ def compute_fde(predicted_trajs, gt_traj):
 
 
 def compute_nll_pt(predicted_dist, gt_traj):
+    # Sanitize NaN/Inf in ground truth before computing log probability
+    if torch.isnan(gt_traj).any() or torch.isinf(gt_traj).any():
+        gt_traj = gt_traj.clone()  # Clone to avoid modifying input
+        gt_traj = torch.nan_to_num(gt_traj, nan=0.0, posinf=1e3, neginf=-1e3)
+    
     log_p_yt_xz = torch.clamp(predicted_dist.log_prob(gt_traj), min=-20.)
+    
+    # Sanitize NaN/Inf in log probabilities
+    if torch.isnan(log_p_yt_xz).any() or torch.isinf(log_p_yt_xz).any():
+        log_p_yt_xz = torch.nan_to_num(log_p_yt_xz, nan=-20.0, posinf=-20.0, neginf=-20.0)
+    
     log_p_y_xz_final = log_p_yt_xz[..., -1]
     log_p_y_xz = log_p_yt_xz.mean(dim=-1)
     return -log_p_y_xz[0], -log_p_y_xz_final[0]

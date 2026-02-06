@@ -290,6 +290,21 @@ def lqr_backward(C, c, F, f, u, params):
             else:
                 Kt = -Qt_ux_.lu_solve(*Qt_uu_free_LU)
 
+        # FORCE: Clamp Kt gain matrix to prevent unbounded feedback
+        # Limit gain magnitudes to [-100, 100] to prevent explosive control signals
+        if torch.isnan(Kt).any() or torch.isinf(Kt).any():
+            print(f"[LQR] WARNING: Kt contains NaN/Inf at t={t}, replacing with zeros")
+            Kt = torch.nan_to_num(Kt, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        # Hard clamp Kt elements to prevent huge gains
+        Kt = torch.clamp(Kt, min=-100.0, max=100.0)
+        
+        # Also clamp kt bias
+        if torch.isnan(kt).any() or torch.isinf(kt).any():
+            print(f"[LQR] WARNING: kt contains NaN/Inf at t={t}, replacing with zeros")
+            kt = torch.nan_to_num(kt, nan=0.0, posinf=0.0, neginf=0.0)
+        kt = torch.clamp(kt, min=-100.0, max=100.0)
+
         Kt_T = Kt.transpose(1,2)
 
         Ks.append(Kt)
@@ -338,6 +353,11 @@ def lqr_forward(x_init, C, c, F, f, Ks, ks, cost_inputs, x, u, true_cost, true_d
             ut = u[t]
             dxt = dx[t]
             new_ut = util.bmv(Kt, dxt) + ut + torch.diag(alphas).mm(kt)
+            
+            # FORCE: Immediately clamp controls to prevent NaN/Inf propagation
+            new_ut = torch.where(torch.isnan(new_ut), torch.zeros_like(new_ut), new_ut)
+            new_ut = torch.where(torch.isinf(new_ut), torch.zeros_like(new_ut), new_ut)
+            new_ut = torch.clamp(new_ut, min=-1e3, max=1e3)
 
             # This is where we should deal with delta_u and u_lower
             if u_zero_I is not None:

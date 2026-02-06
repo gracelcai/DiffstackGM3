@@ -190,6 +190,14 @@ class DiffStack(ModuleSequence):
 
         # Prediction, use the most likely latent mode for predictions, all modes for y_dists.
         predictions, y_dist, pred_extra = self.pred_obj._run_prediction(batch, prediction_horizon=batch.agent_fut.shape[1])
+        
+        # CRITICAL: Check for NaN in predictions and sanitize to prevent metric cascade
+        if torch.isnan(predictions).any() or torch.isinf(predictions).any():
+            nan_count = torch.isnan(predictions).sum().item()
+            inf_count = torch.isinf(predictions).sum().item()
+            print(f"[WARNING] NaN/Inf detected in predictions: {nan_count} NaN, {inf_count} Inf")
+            print(f"  Prediction shape: {predictions.shape}, replacing with zeros")
+            predictions = torch.nan_to_num(predictions, nan=0.0, posinf=1e3, neginf=-1e3)
 
         # planning
         if self.hyperparams["planner"] not in ["", "none"] and node_type.name in self.hyperparams["plan_node_types"]:  

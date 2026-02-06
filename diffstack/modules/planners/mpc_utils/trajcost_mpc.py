@@ -215,6 +215,8 @@ class TrajCostMPC(torch.nn.Module):
         
         for i in range(self.lqr_iter):
             u = _clamp_u_to_bounds(u)
+            # FORCE: Aggressive control saturation to prevent unbounded/NaN controls
+            u = self._force_bounded_controls(u)
             u = Variable(util.detach_maybe(u), requires_grad=True)
             # Linearize the dynamics around the current trajectory.
             x = util.get_traj(self.T, u, x_init=x_init, dynamics=dx)
@@ -348,7 +350,10 @@ class TrajCostMPC(torch.nn.Module):
         # Clone all best tensors before concatenating to avoid view issues
         x = torch.cat([x_elem.clone() for x_elem in best['x']], dim=1)
         u = torch.cat([u_elem.clone() for u_elem in best['u']], dim=1)
-        u = _clamp_u_to_bounds(torch.nan_to_num(u, nan=0.0, posinf=0.0, neginf=0.0))
+        u = torch.nan_to_num(u, nan=0.0, posinf=0.0, neginf=0.0)
+        u = _clamp_u_to_bounds(u)
+        # FORCE: Apply aggressive control bounding to final solution
+        u = self._force_bounded_controls(u)
         full_du_norm = best['full_du_norm']
         alpha_du_norm = best['alpha_du_norm']
 
@@ -392,6 +397,49 @@ class TrajCostMPC(torch.nn.Module):
             return (x, u, costs, converged_mask.detach(), iters)
         else:
             return (x, u, costs)
+
+    def _force_bounded_controls(self, u_tensor):
+        """Forcefully bound controls to prevent unbounded/NaN values.
+        
+        This applies multiple levels of control saturation:
+        1. Hard clamp to user-defined bounds (u_lower, u_upper)
+        2. Replace NaN/Inf with zeros
+        3. Clamp magnitude to prevent numerical overflow
+        4. Apply soft saturation using tanh for smooth gradients
+        """
+        if u_tensor is None:
+            return u_tensor
+        
+        # Step 1: Clamp to user-defined bounds if they exist
+        u_bounded = u_tensor.clone()
+        if self.u_lower is not None:
+            lb = self.u_lower
+            ub = self.u_upper
+            if isinstance(lb, float):
+                u_bounded = util.eclamp(u_bounded, lb, ub)
+            elif lb.ndim == 1:
+                lb_exp = lb.type_as(u_bounded).unsqueeze(0).unsqueeze(0).expand_as(u_bounded)
+                ub_exp = ub.type_as(u_bounded).unsqueeze(0).unsqueeze(0).expand_as(u_bounded)
+                u_bounded = util.eclamp(u_bounded, lb_exp, ub_exp)
+            else:
+                lb_exp = lb.type_as(u_bounded)
+                ub_exp = ub.type_as(u_bounded)
+                u_bounded = util.eclamp(u_bounded, lb_exp, ub_exp)
+        
+        # Step 2: Replace any NaN/Inf with zeros
+        u_bounded = torch.where(torch.isnan(u_bounded), torch.zeros_like(u_bounded), u_bounded)
+        u_bounded = torch.where(torch.isinf(u_bounded), torch.zeros_like(u_bounded), u_bounded)
+        
+        # Step 3: Hard clamp magnitude to prevent overflow
+        # Limit each control dimension to [-1000, 1000] as hard safety boundary
+        u_bounded = torch.clamp(u_bounded, min=-1000.0, max=1000.0)
+        
+        # Step 4: Soft saturation using tanh for smooth gradients
+        # Scale controls so that typical values remain unchanged, but large values saturate smoothly
+        saturation_scale = 5.0  # Controls > ±5.0 will start saturating
+        u_soft_sat = saturation_scale * torch.tanh(u_bounded / saturation_scale)
+        
+        return u_soft_sat
 
     @staticmethod
     def detach_unconverged_tensor(t, converged_mask):

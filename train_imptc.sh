@@ -25,11 +25,11 @@ export MASTER_PORT=$((29500 + RANDOM % 1000))
 IMPTC_DATA_PATH="./data/imptc_set_03"
 
 # # Training configuration
-# EXPERIMENT_NAME="diffstack_imptc_gm3"
-# DYNAMICS_MODEL="gm3"
+EXPERIMENT_NAME="diffstack_imptc_gm3"
+DYNAMICS_MODEL="gm3"
 
-EXPERIMENT_NAME="diffstack_imptc_unicycle"
-DYNAMICS_MODEL="unicycle"
+# EXPERIMENT_NAME="diffstack_imptc_unicycle"
+# DYNAMICS_MODEL="unicycle"
 
 TRAIN_DATA="imptc-train"
 EVAL_DATA="imptc-eval"

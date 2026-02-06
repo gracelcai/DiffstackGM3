@@ -110,8 +110,8 @@ class GM3Dynamics(LinearizedDynamics):
         dtype = vx.dtype
         
         # Clamp controls to reasonable limits
-        omega_desired = torch.clamp(omega_desired, min=-5.0, max=5.0)
-        a = torch.clamp(a, min=-10.0, max=10.0)
+        omega_desired = torch.clamp(omega_desired, min=-3.0, max=3.0)
+        a = torch.clamp(a, min=-6.0, max=6.0)
         
         # Calculate current speed (magnitude of velocity)
         v = torch.sqrt(vx**2 + vy**2)
@@ -124,16 +124,22 @@ class GM3Dynamics(LinearizedDynamics):
         # Use desired yaw rate to calculate steering
         delta = torch.atan2(omega_desired * self.wheelbase, v_safe)
         
-        # Clamp steering angle to realistic limits (±45 degrees)
-        # max_steering = torch.tensor(0.785, dtype=dtype, device=device)  # ~45 degrees
-        # delta = torch.tanh(delta / max_steering) * max_steering
+        # Clamp steering angle to realistic limits (±35 degrees)
+        max_steering = torch.tensor(0.610865, dtype=dtype, device=device)  # ~35 degrees
+        delta = max_steering * torch.tanh(delta / max_steering)
         
-        # For wheel angular velocity: omega_wheel = v / R
-        # Get tire radius from vehicle (use first tire as reference)
+        # For wheel angular velocity: map acceleration to desired speed
+        # v_next = v + a * dt, then omega_wheel = v_next / R
         tire_radius = self.vehicle.tires[0].R.to(device=device, dtype=dtype)
-        # Ensure tire_radius is positive and reasonable
         tire_radius_safe = torch.maximum(tire_radius, torch.tensor(0.01, dtype=dtype, device=device))
-        omega_wheel = v_safe / tire_radius_safe
+        v_next = torch.clamp(v + a * self.dt, min=0.0, max=50.0)
+        omega_wheel = v_next / tire_radius_safe
+        # Clamp wheel speed to reasonable limits
+        omega_wheel = torch.clamp(omega_wheel, min=-200.0, max=200.0)
+
+        # Final safety: remove NaN/Inf
+        delta = torch.nan_to_num(delta, nan=0.0, posinf=0.0, neginf=0.0)
+        omega_wheel = torch.nan_to_num(omega_wheel, nan=0.0, posinf=200.0, neginf=-200.0)
         
         return delta, omega_wheel
     
